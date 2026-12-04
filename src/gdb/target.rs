@@ -66,6 +66,7 @@ pub fn debug_attrs(requester: RequesterId) -> MemAttrs {
 
 /// Why a target refused.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TargetError {
     /// No CPU with that index — a thread id the client made up.
     NoSuchCpu,
