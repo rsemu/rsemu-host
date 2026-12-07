@@ -68,7 +68,12 @@ mod compat;
 
 /// The name the installed hooks are filed under, beside the cores they
 /// captured. No CPU class is called that.
-const HOOKS: &str = "trace.hooks";
+///
+/// Not API: `pub` because the CLI's compatibility list (`compat`, which is
+/// the CLI's once the frontends are their own crate) checks what
+/// [`install_hooks`] filed under it (`docs/split/design.md` §4).
+#[doc(hidden)]
+pub const HOOKS: &str = "trace.hooks";
 
 /// Turn on the counting for `channels`.
 ///
