@@ -8,9 +8,9 @@
 
 #[cfg(feature = "machine-apple1")]
 use super::collect;
-use super::kebab;
 #[cfg(feature = "machine-apple1")]
 use crate::core::trace::Channel;
+use crate::core::trace::cpu::kebab;
 
 #[test]
 fn availability_is_the_feature_and_nothing_else() {

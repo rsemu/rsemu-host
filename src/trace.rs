@@ -25,20 +25,15 @@
 //!
 //! # How it gets hold of a processor
 //!
-//! The same seam [`crate::host::display::pc::capture`] uses, for the same
-//! reason and with the same note attached: `Device` has no `Any` in its
+//! Through each core family's [`TraceHook`]: `Device` has no `Any` in its
 //! supertrait chain, so there is no route from a `dyn Device` to a concrete
-//! core. [`install`] therefore takes its handle at the one moment the concrete
-//! type exists — construction — by replacing each CPU class's constructor with
-//! one that keeps a clone before handing the device on.
-//!
-//! That means the constructor call is written **twice**: once in `cpu::x86::
-//! bind` and once here. A drift between them would build a subtly different
-//! machine, so it is not left to care: `tests/cli_trace.rs` asserts that the
-//! same workload reaches the same state hash with tracing installed and
-//! without, which is exactly the assertion a wrong default variant fails. When
-//! `Device` grows a statistics hook the way it will grow a scanout one, this
-//! and the display seam delete together.
+//! core, and a hook takes its handle at construction instead
+//! ([`core::trace::cpu`](crate::core::trace::cpu) has the whole story). The
+//! hooks live with their cores (`cpu::<x>::trace`) and are registered into a
+//! [`Catalog`](crate::machine::Catalog); [`install_hooks`] runs the ones it is
+//! handed and files them with the build's host objects, and [`collect`] finds
+//! them there. So this module names no core, and [`install`], which installs
+//! every hook this build has, is the umbrella's.
 //!
 //! # What is not here
 //!
@@ -57,31 +52,31 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::error::Result;
+use crate::core::hosts::{Captured, HostObjects};
+use crate::core::trace::cpu::{KIND, TraceHook};
 use crate::core::trace::{Channel, Table};
 use crate::machine::Machine;
 
-#[allow(unused_imports)]
-use crate::core::hosts::{Captured, HostKind, HostObjects};
+pub use crate::core::trace::cpu::captured;
+pub use crate::host::trace::compat::{TRACE_HOOKS, install};
 
-/// The `HostKind` slot the captured processors live in.
-///
-/// The same kind the display seam uses, and safely so: an entry is keyed on
-/// `(kind, name)` and the names here are CPU class names, which no scanout
-/// capture claims. Nothing is ever `take`n out of it either — [`collect`] reads
-/// through `Captured::all` and leaves the handles where they are, so a caller
-/// may collect twice.
-#[allow(dead_code)]
-const KIND: HostKind = HostKind::CAPTURE;
+mod compat;
+
+/// The name the installed hooks are filed under, beside the cores they
+/// captured. No CPU class is called that.
+const HOOKS: &str = "trace.hooks";
 
 /// Turn on the counting for `channels`.
 ///
-/// Separate from [`install`] because they happen at different moments and one
-/// of them may be skipped: the interception has to be in place *before* the
-/// machine is built, while enabling can wait until the run is about to start —
-/// and a caller that only wants `sched` never needs the interception at all.
+/// Separate from [`install_hooks`] because they happen at different moments
+/// and one of them may be skipped: the interception has to be in place
+/// *before* the machine is built, while enabling can wait until the run is
+/// about to start — and a caller that only wants `sched` never needs the
+/// interception at all.
 pub fn enable(channels: &[Channel]) {
     for ch in channels {
         crate::core::trace::enable(*ch);
@@ -97,92 +92,36 @@ pub fn available() -> bool {
     cfg!(feature = "trace")
 }
 
-/// Intercept this build's processor constructors, so the `cpu` channel has
-/// something to read when the run ends.
+/// Intercept the processor constructors `hooks` name, so the `cpu` channel
+/// has something to read when the run ends.
 ///
 /// Call it on the [`BuildOptions`](crate::machine::BuildOptions) *before*
-/// [`crate::machine::build`]. Harmless when the build has no processor classes
-/// in it at all: nothing is replaced and [`collect`] finds nothing.
+/// [`crate::machine::build`], with a catalog's
+/// [`Hooks::traces`](crate::machine::compose::Hooks::traces) (or this
+/// build's whole set, [`TRACE_HOOKS`], which is what [`install`] does). The
+/// hooks are filed with the options' host objects, which is how [`collect`]
+/// finds them. Harmless with no hooks, or on a build with no processor of
+/// theirs: nothing is replaced and [`collect`] finds nothing.
 ///
 /// # Errors
 ///
 /// [`Error::Config`](crate::Error::Config) if something else has already
-/// claimed this build's capture table under one of these class names.
-#[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-pub fn install(options: &mut crate::machine::BuildOptions) -> Result<()> {
-    // One arm per core family that keeps translation statistics, exactly like
-    // the registration lists in `machine::catalog` and the scanout arms in
-    // `src/bin/rsemu.rs`: a family that is not named here is not in the trace,
-    // and that is visible by reading the code rather than by running it.
-    #[cfg(all(feature = "cpu-x86", feature = "cpu-x86-lift", feature = "jit"))]
-    {
-        use crate::cpu::x86::{Variant, X86};
-        let seen: alloc::sync::Arc<Captured<X86>> =
-            options
-                .realize
-                .hosts
-                .open(KIND, crate::cpu::x86::CLASS.name, Captured::new)?;
-        // `Variant::I80486` is what `cpu::x86::bind` defaults to; the state-hash
-        // test is what keeps the two in step.
-        options
-            .bindings
-            .replace(crate::cpu::x86::CLASS.name, move |props| {
-                let cpu =
-                    alloc::sync::Arc::new(X86::from_props_defaulting(props, Variant::I80486)?);
-                seen.push(&cpu);
-                Ok(cpu)
-            });
+/// claimed this build's capture table under one of the hooks' class names.
+pub fn install_hooks(
+    options: &mut crate::machine::BuildOptions,
+    hooks: &[TraceHook],
+) -> Result<()> {
+    if hooks.is_empty() {
+        return Ok(());
     }
-    #[cfg(all(feature = "cpu-arm-a64", feature = "cpu-arm-a64-lift", feature = "jit"))]
-    {
-        use crate::cpu::arm::a64::Cpu;
-        let seen: alloc::sync::Arc<Captured<Cpu>> =
-            options
-                .realize
-                .hosts
-                .open(KIND, crate::cpu::arm::a64::CLASS.name, Captured::new)?;
-        options
-            .bindings
-            .replace(crate::cpu::arm::a64::CLASS.name, move |props| {
-                let cpu = alloc::sync::Arc::new(Cpu::from_props(props)?);
-                seen.push(&cpu);
-                Ok(cpu)
-            });
-    }
-    // No `jit` in the gate: the m68k frontend runs its blocks on the portable
-    // IR backend and has no host code generator, so `cpu-m68k-lift` alone is
-    // what makes there be anything to count.
-    #[cfg(feature = "cpu-m68k-lift")]
-    {
-        use crate::cpu::m68k::M68k;
-        let seen: alloc::sync::Arc<Captured<M68k>> =
-            options
-                .realize
-                .hosts
-                .open(KIND, crate::cpu::m68k::CLASS.name, Captured::new)?;
-        options
-            .bindings
-            .replace(crate::cpu::m68k::CLASS.name, move |props| {
-                let cpu = alloc::sync::Arc::new(M68k::from_props(props)?);
-                seen.push(&cpu);
-                Ok(cpu)
-            });
-    }
-    #[cfg(all(feature = "cpu-riscv", feature = "cpu-riscv-lift", feature = "jit"))]
-    {
-        use crate::cpu::riscv::Hart;
-        let seen: alloc::sync::Arc<Captured<Hart>> =
-            options
-                .realize
-                .hosts
-                .open(KIND, crate::cpu::riscv::CLASS.name, Captured::new)?;
-        options
-            .bindings
-            .replace(crate::cpu::riscv::CLASS.name, move |props| {
-                let hart = alloc::sync::Arc::new(Hart::from_props(props)?);
-                seen.push(&hart);
-                Ok(hart)
-            });
+    let installed: Arc<Captured<TraceHook>> =
+        options.realize.hosts.open(KIND, HOOKS, Captured::new)?;
+    for hook in hooks {
+        if installed.all().iter().any(|h| h.name == hook.name) {
+            continue;
+        }
+        (hook.install)(options)?;
+        installed.push(&Arc::new(*hook));
     }
     Ok(())
 }
@@ -360,185 +299,21 @@ fn clocks(machine: &Machine, table: &mut Table) {
 /// taken at construction, before the instance exists), so the two are matched
 /// by construction order, which is declaration order; a machine where the
 /// counts disagree falls back to an index rather than mislabelling a row.
-#[allow(unused_variables)]
+/// The rows themselves are each family's [`TraceHook`]'s; the totals are
+/// this function's.
 fn cpus(machine: &Machine, hosts: &HostObjects, table: &mut Table) {
-    #[cfg(all(feature = "cpu-x86", feature = "cpu-x86-lift", feature = "jit"))]
-    {
-        let paths = paths_of(machine, crate::cpu::x86::CLASS.name);
-        for (index, cpu) in captured::<crate::cpu::x86::X86>(hosts, crate::cpu::x86::CLASS.name)
-            .iter()
-            .enumerate()
-        {
-            let name = label(&paths, index);
-            table.note(
-                &name,
-                &format!("engine={}", kebab(&format!("{:?}", cpu.engine()))),
-            );
-            let Some(stats) = cpu.jit_stats() else {
-                continue;
-            };
-            let rows = [
-                ("blocks", stats.blocks),
-                ("compiled", stats.compiled),
-                ("chained", stats.chained),
-                ("translated", stats.translated),
-                ("invalidated", stats.invalidated),
-                ("retired", stats.retired),
-                ("interpreted", stats.interpreted),
-            ];
-            emit(table, &name, &rows);
-        }
-    }
-    #[cfg(all(feature = "cpu-arm-a64", feature = "cpu-arm-a64-lift", feature = "jit"))]
-    {
-        let paths = paths_of(machine, crate::cpu::arm::a64::CLASS.name);
-        for (index, cpu) in
-            captured::<crate::cpu::arm::a64::Cpu>(hosts, crate::cpu::arm::a64::CLASS.name)
-                .iter()
-                .enumerate()
-        {
-            let name = label(&paths, index);
-            table.note(
-                &name,
-                &format!("engine={}", kebab(&format!("{:?}", cpu.engine()))),
-            );
-            let Some(stats) = cpu.jit_stats() else {
-                continue;
-            };
-            let rows = [
-                ("blocks", stats.blocks),
-                ("compiled", stats.compiled),
-                ("chained", stats.chained),
-                ("translated", stats.translated),
-                // A64 counts the two invalidation mechanisms apart, because a
-                // single total lets one of them stop working while the other
-                // holds the number up — a mutation pass demonstrated exactly
-                // that. The sum is reported too, so the row means the same
-                // thing it does on x86.
-                ("invalidated", stats.smc + stats.smc_interpreted),
-                ("invalidated.in-block", stats.smc),
-                ("invalidated.interpreted", stats.smc_interpreted),
-                ("retired", stats.retired),
-                ("interpreted", stats.interpreted),
-                ("fast-loads", stats.fast_loads),
-                ("fast-stores", stats.fast_stores),
-            ];
-            emit(table, &name, &rows);
-        }
-    }
-    #[cfg(all(feature = "cpu-riscv", feature = "cpu-riscv-lift", feature = "jit"))]
-    {
-        let paths = paths_of(machine, crate::cpu::riscv::CLASS.name);
-        for (index, hart) in
-            captured::<crate::cpu::riscv::Hart>(hosts, crate::cpu::riscv::CLASS.name)
-                .iter()
-                .enumerate()
-        {
-            let name = label(&paths, index);
-            table.note(
-                &name,
-                &format!("engine={}", kebab(&format!("{:?}", hart.engine()))),
-            );
-            // `retired-total` is the architectural `minstret`, which counts
-            // interpreted instructions too and is therefore *not* the
-            // `retired` row below: that one is what retired inside a block,
-            // and the two together are what says how much of a run the
-            // translated engine actually carried.
-            table.set(&format!("cpu.{name}.retired-total"), hart.instret());
-            table.set(&format!("cpu.{name}.cycles"), hart.cycles());
-            let Some(stats) = hart.jit_stats() else {
-                continue;
-            };
-            let rows = [
-                ("blocks", stats.blocks),
-                ("compiled", stats.compiled),
-                ("chained", stats.chained),
-                ("translated", stats.translated),
-                // Counted apart for the reason A64 counts them apart: a single
-                // total lets one of the two mechanisms stop working while the
-                // other holds the number up. The sum is reported too, so the
-                // row means the same thing it does on x86.
-                ("invalidated", stats.smc + stats.smc_interpreted),
-                ("invalidated.in-block", stats.smc),
-                ("invalidated.interpreted", stats.smc_interpreted),
-                ("retired", stats.retired),
-                ("interpreted", stats.interpreted),
-                ("fast-loads", stats.fast_loads),
-                ("fast-stores", stats.fast_stores),
-            ];
-            emit(table, &name, &rows);
-        }
-    }
-
-    #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
-    {
-        let paths = paths_of(machine, crate::cpu::m68k::CLASS.name);
-        for (index, cpu) in captured::<crate::cpu::m68k::M68k>(hosts, crate::cpu::m68k::CLASS.name)
-            .iter()
-            .enumerate()
-        {
-            let name = label(&paths, index);
-            table.note(
-                &name,
-                &format!("engine={}", kebab(&format!("{:?}", cpu.engine()))),
-            );
-            let Some(stats) = cpu.jit_stats() else {
-                continue;
-            };
-            // Spelled the way the other three cores spell them, so one script
-            // can ask any board the same question — with the two rows this
-            // core has and they do not: `faults`, because a fault here hands
-            // the instruction back to the interpreter rather than being
-            // delivered from the block, and `declined`, because the subset
-            // has real exclusions and how often a run ends at one is the
-            // question `lift`'s ledger turns on.
-            let rows = [
-                ("blocks", stats.executed),
-                ("compiled", stats.compiled),
-                ("chained", stats.chained),
-                ("linked", stats.linked),
-                ("translated", stats.lifted),
-                // Counted apart for the reason the other cores count them
-                // apart: a single total lets one of the two mechanisms stop
-                // working while the other holds the number up.
-                ("invalidated", stats.invalidated),
-                ("invalidated.in-block", stats.invalidated_in_block),
-                ("invalidated.interpreted", stats.invalidated_interpreted),
-                ("retired", stats.retired),
-                ("interpreted", stats.interpreted),
-                ("faults", stats.faults),
-                ("spent", stats.spent),
-                ("declined", stats.declined),
-            ];
-            emit(table, &name, &rows);
-            // And the histogram: one row per `(category, mnemonic)`, which is
-            // the number that says *what* to lift next rather than that there
-            // is something. `M68k::jit_declines` orders it.
-            let Some(declines) = cpu.jit_declines() else {
-                continue;
-            };
-            let mut by_reason = alloc::collections::BTreeMap::new();
-            for row in &declines {
-                table.set(
-                    &format!(
-                        "cpu.{name}.decline.{}.{}",
-                        row.reason.name(),
-                        // A mnemonic is upper case and has no whitespace in
-                        // it, but `Op::mnemonic` is the ISA's string and not
-                        // this module's, and a row is two whitespace-separated
-                        // fields with no quoting — so the format is defended
-                        // here rather than assumed, exactly as `mmio` defends
-                        // a region's name.
-                        row_name(row.what)
-                    ),
-                    row.count,
-                );
-                *by_reason.entry(row.reason).or_insert(0u64) += row.count;
-            }
-            for (reason, count) in by_reason {
-                table.set(&format!("cpu.{name}.decline.{}", reason.name()), count);
-            }
-        }
+    // One hook per core family that keeps translation statistics, in the
+    // order they were installed: a family whose hook was not installed is
+    // not in the trace, and that is visible in the list handed to
+    // `install_hooks` rather than by running it.
+    let installed = hosts
+        .get::<Captured<TraceHook>>(KIND, HOOKS)
+        .ok()
+        .flatten()
+        .map(|seen| seen.all())
+        .unwrap_or_default();
+    for hook in &installed {
+        (hook.collect)(machine, hosts, table);
     }
 
     // A board whose processors keep none of these counters — a 6502, an
@@ -589,19 +364,10 @@ fn cpus(machine: &Machine, hosts: &HostObjects, table: &mut Table) {
     }
 }
 
-/// Write one core's rows under `cpu.<name>.<row>`.
-#[allow(dead_code)]
-fn emit(table: &mut Table, name: &str, rows: &[(&str, u64)]) {
-    for (row, value) in rows {
-        table.set(&format!("cpu.{name}.{row}"), *value);
-    }
-}
-
 /// Add up every per-core row with this suffix.
 ///
 /// Reads the table back rather than accumulating alongside it, so a core family
 /// added later is included in the totals without touching this function.
-#[allow(dead_code)]
 fn sum_over(table: &Table, row: &str) -> Option<u64> {
     let suffix = format!(".{row}");
     let aggregate = format!("cpu.{row}");
@@ -615,91 +381,6 @@ fn sum_over(table: &Table, row: &str) -> Option<u64> {
         total = Some(total.unwrap_or(0) + value);
     }
     total
-}
-
-/// A row-name fragment out of an arbitrary label: lower case, and no
-/// whitespace to break the two-field row format.
-///
-/// Not [`kebab`], which inserts a separator at every capital and would turn
-/// `MOVEM` into `m-o-v-e-m`. A mnemonic is already one word.
-#[allow(dead_code)]
-fn row_name(label: &str) -> String {
-    label
-        .chars()
-        .map(|c| {
-            if c.is_whitespace() {
-                '_'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect()
-}
-
-/// A core's `Engine` in the spelling the machine file uses.
-///
-/// The three engine enumerations have no `Display` and no `as_str`, and their
-/// `Debug` spelling is `JitHost` where `engine = "jit-host"` is what a person
-/// wrote in the board. Converting is six lines here against an accessor added
-/// to three files somebody else owns; when those grow an `as_str`, this
-/// deletes.
-#[allow(dead_code)]
-fn kebab(debug: &str) -> String {
-    let mut out = String::new();
-    for (index, ch) in debug.char_indices() {
-        if ch.is_ascii_uppercase() {
-            if index != 0 {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// The instance paths of every device of `class`, in declaration order.
-#[allow(dead_code)]
-fn paths_of(machine: &Machine, class: &str) -> Vec<String> {
-    machine
-        .devices()
-        .iter()
-        .filter(|d| d.class().name == class)
-        .map(|d| d.path().to_string())
-        .collect()
-}
-
-/// The name row for the `index`th captured core of a class.
-#[allow(dead_code)]
-fn label(paths: &[String], index: usize) -> String {
-    paths
-        .get(index)
-        .cloned()
-        .unwrap_or_else(|| format!("cpu{index}"))
-}
-
-/// Every core of `class` this build constructed, oldest first.
-///
-/// Public because the handles are worth more than the table to a caller that
-/// has a use for the core itself — a differential harness comparing two engines
-/// on one board, an embedder reading a register — and because it is where the
-/// key convention is written down: [`install`] files each core under
-/// `(HostKind::CAPTURE, <class name>)`, and this is the matching read.
-///
-/// Empty unless [`install`] was called on the options this machine was built
-/// from, which is the honest answer for a build that never asked to trace.
-#[must_use]
-pub fn captured<T: core::any::Any + Send + Sync>(
-    hosts: &HostObjects,
-    class: &'static str,
-) -> Vec<alloc::sync::Arc<T>> {
-    hosts
-        .get::<Captured<T>>(KIND, class)
-        .ok()
-        .flatten()
-        .map(|seen| seen.all())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
