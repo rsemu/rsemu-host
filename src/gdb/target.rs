@@ -52,7 +52,7 @@ use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::state::{ChunkReader, MachineShape, StateReader, StateWriter};
 use crate::machine::Machine;
 
-use super::arch::{Arch, RegDesc};
+use crate::core::debug::{Arch, RegDesc};
 
 /// Attributes for every access a debugger makes.
 ///
@@ -647,26 +647,32 @@ pub struct MachineTarget<'a> {
 }
 
 impl<'a> MachineTarget<'a> {
-    /// Wrap a machine, discovering its CPUs.
+    /// Wrap a machine, discovering its CPUs among the register maps `arches`.
     ///
-    /// A device is a CPU here when this build has a register map for its class
-    /// ([`super::arch::for_cpu`]) and the machine gave it a clock domain. A
-    /// core with no domain cannot be stepped, and presenting a thread that
-    /// cannot be stepped is worse than not presenting it.
+    /// `arches` is the set of maps to serve: a catalog's
+    /// ([`Hooks::gdb_arches`](crate::machine::compose::Hooks::gdb_arches)), or
+    /// the whole build's ([`super::arch::all`]). The stub names no core of its
+    /// own; each core carries its map (`cpu::<x>::gdb`).
+    ///
+    /// A device is a CPU here when `arches` has a register map for its class
+    /// ([`core::debug::for_cpu`](crate::core::debug::for_cpu)) and the machine
+    /// gave it a clock domain. A core with no domain cannot be stepped, and
+    /// presenting a thread that cannot be stepped is worse than not presenting
+    /// it.
     ///
     /// The map is chosen per *instance*, not per class: `cpu.x86` is an 8088 on
     /// one board and an x86-64 part on another, and the width of the address
-    /// space the board gave it is what says which. [`super::arch::for_cpu`] has
-    /// the reasoning.
+    /// space the board gave it is what says which.
+    /// [`core::debug::for_cpu`](crate::core::debug::for_cpu) has the reasoning.
     #[must_use]
-    pub fn new(machine: &'a mut Machine) -> MachineTarget<'a> {
+    pub fn new(machine: &'a mut Machine, arches: &[&'static Arch]) -> MachineTarget<'a> {
         let mut cpus = Vec::new();
         for (index, entry) in machine.devices().iter().enumerate() {
             let bits = entry
                 .space_index()
                 .and_then(|i| machine.spaces().get(i))
                 .map(|entry| entry.space().bits());
-            let Some(arch) = super::arch::for_cpu(entry.class().name, bits) else {
+            let Some(arch) = crate::core::debug::for_cpu(arches, entry.class().name, bits) else {
                 continue;
             };
             let Some(domain) = entry.domain() else {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::host::gdb::arch::{Arch, Feature, RegDesc, RegType};
+use crate::core::debug::{Arch, Feature, RegDesc, RegType};
 use crate::host::gdb::packet::Framer;
 use crate::host::gdb::target::{MemKind, MemRegion, TargetResult, WatchSupport};
 

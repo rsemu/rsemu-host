@@ -86,7 +86,7 @@ fn apple1_spinning() -> (Machine, std::sync::Arc<HostObjects>) {
 ))]
 fn script(machine: &mut Machine, hosts: &HostObjects, lines: &[&str]) -> String {
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(machine);
+    let mut target = MachineTarget::new(machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(hosts),
         // A deadline, so that a bare `cont` — which is interactive and stops
@@ -321,7 +321,7 @@ fn every_command_the_gdbstub_already_answers_is_reachable_here() {
 fn quit_and_its_spellings_end_the_session() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -525,7 +525,7 @@ fn regs_answers_one_register_by_name_and_refuses_one_that_is_not_there() {
 fn step_moves_the_program_counter_and_status_admits_it() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -575,7 +575,7 @@ fn a_step_count_that_is_not_a_count_is_refused() {
 fn a_long_step_can_be_interrupted() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     // "Ctrl-C" arrives while the fourth instruction is being asked about.
     let asked = core::cell::Cell::new(0u32);
     let stop = || {
@@ -735,7 +735,7 @@ fn rewind_puts_the_machine_back_where_it_was() {
     let mut timeline = Timeline::with_default_cadence(recorder);
 
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: Some(&mut timeline),
@@ -790,7 +790,7 @@ fn rewind_puts_the_machine_back_where_it_was() {
 fn a_deadline_bounds_a_cont_that_named_no_span() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -815,7 +815,7 @@ fn an_advance_stops_when_the_session_says_to() {
     // the slice boundary rather than at its deadline.
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,

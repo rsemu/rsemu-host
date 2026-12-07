@@ -465,7 +465,8 @@ pub enum ExitReason {
     Stopped,
 }
 
-/// Run `machine` under a debugger until it is killed or `keep_going` says stop.
+/// Run `machine` under a debugger until it is killed or `keep_going` says stop,
+/// serving the register maps in `arches` (see [`MachineTarget::new`]).
 ///
 /// The whole session loop in one call, so a front end is three lines. Between
 /// turns it calls `keep_going`, which is where a console is pumped and a
@@ -477,10 +478,11 @@ pub enum ExitReason {
 /// A socket error the session cannot continue past.
 pub fn serve(
     machine: &mut Machine,
+    arches: &[&'static crate::core::debug::Arch],
     server: &mut GdbServer,
     mut keep_going: impl FnMut(&mut Machine) -> bool,
 ) -> std::io::Result<ExitReason> {
-    let mut target = MachineTarget::new(machine);
+    let mut target = MachineTarget::new(machine, arches);
     loop {
         let progress = server.poll(&mut target)?;
         if progress == Progress::Kill {
