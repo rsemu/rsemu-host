@@ -25,18 +25,30 @@ fn an_engine_name_comes_out_the_way_a_machine_file_spells_it() {
     assert_eq!(kebab(""), "");
 }
 
+/// The Apple family composed alone: a frontend's tests name the families
+/// they need rather than the CLI's whole catalog (`docs/split/design.md`
+/// §2.5).
+#[cfg(feature = "machine-apple1")]
+fn apple() -> crate::machine::Catalog {
+    let mut catalog = crate::machine::Catalog::new();
+    crate::dev::apple::register(&mut catalog).expect("the Apple family composes");
+    catalog
+}
+
 /// A machine with a clock in it, built without touching the catalog's own
 /// bindings, so this test needs no CPU feature.
 #[cfg(feature = "machine-apple1")]
 fn apple1() -> (crate::machine::Machine, crate::machine::BuildOptions) {
-    let entry = crate::machine::catalog::machine("apple1").expect("this build ships apple1");
-    let mut options = crate::machine::catalog::build_options().expect("the catalog agrees");
+    let catalog = apple();
+    let entry = catalog
+        .machine("apple1")
+        .expect("the Apple family ships apple1");
+    let mut options = catalog.build_options();
     options
         .realize
         .media
         .insert("rom", &crate::dev::apple1::RSMON[..]);
-    let registry = crate::machine::catalog::registry().expect("a registry");
-    let machine = crate::machine::build(entry.name, entry.source, &registry, &options)
+    let machine = crate::machine::build(entry.name, entry.source, catalog.registry(), &options)
         .expect("the shipped apple1 builds");
     (machine, options)
 }
@@ -60,7 +72,7 @@ fn a_header_says_which_run_this_is_even_with_no_channels() {
 #[test]
 fn the_clock_channel_reports_what_the_forest_reports() {
     let mut machine = apple1().0;
-    let options = crate::machine::catalog::build_options().expect("the catalog agrees");
+    let options = apple().build_options();
     machine
         .run_for(crate::core::clock::GlobalTime::from_nanos(1_000_000))
         .expect("a millisecond of apple1");

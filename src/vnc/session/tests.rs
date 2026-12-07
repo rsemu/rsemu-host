@@ -32,10 +32,12 @@ impl InputSink for Seen {
 }
 
 fn a_machine() -> Machine {
-    let registry = crate::machine::catalog::registry().expect("this build's registry");
+    // RAM is a builtin: an empty catalog has every class this board names.
+    let catalog = crate::machine::Catalog::new();
+    let registry = catalog.registry();
     let options = crate::machine::BuildOptions::new()
-        .with_classes(crate::machine::catalog::classes())
-        .with_bindings(crate::machine::catalog::bindings().expect("this build's bindings"));
+        .with_classes(catalog.classes().clone())
+        .with_bindings(catalog.bindings().clone());
     crate::machine::build(
         "vnc-session.machine",
         r#"
@@ -46,7 +48,7 @@ fn a_machine() -> Machine {
               map mem 0x0000 size 0x100 = dram
             }
             "#,
-        &registry,
+        registry,
         &options,
     )
     .expect("a machine with nothing but memory")

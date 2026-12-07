@@ -8,6 +8,25 @@
 
 use super::*;
 
+/// The families these tests boot boards from — the Apple 1's and the PC's —
+/// composed alone, once. A frontend's tests name the families they need
+/// rather than the CLI's whole catalog (`docs/split/design.md` §2.5); the
+/// boards' CPU families come with them, and so do their gdb register maps.
+#[cfg(any(
+    feature = "machine-apple1",
+    all(feature = "machine-pc-at", feature = "dev-medium")
+))]
+fn families() -> &'static crate::machine::Catalog {
+    static FAMILIES: std::sync::OnceLock<crate::machine::Catalog> = std::sync::OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let mut c = crate::machine::Catalog::new();
+        crate::dev::apple::register(&mut c).expect("the Apple family composes");
+        #[cfg(feature = "machine-pc-at")]
+        crate::dev::pc::register(&mut c).expect("the PC family composes");
+        c
+    })
+}
+
 /// `device` cuts a long `Debug` rendering at a byte count, and a rendering is
 /// not ASCII just because most of one is. Ungated on purpose: it needs no
 /// machine, so it still runs in a `--features monitor` build that has none.
@@ -39,10 +58,12 @@ fn apple1() -> (Machine, std::sync::Arc<HostObjects>) {
     // and MIT — exactly as `rsemu run apple1` binds it when nobody names a
     // file. A machine with an empty ROM would boot into open bus and every
     // assertion about what the guest does would be about nothing.
-    let builtin = crate::machine::catalog::builtins("apple1")
+    let builtin = families()
+        .builtins("apple1")
         .first()
         .expect("the apple1 ships a monitor ROM");
-    crate::machine::catalog::build_catalog_with_hosts("apple1", &[(builtin.slot, builtin.bytes)])
+    families()
+        .build("apple1", &[(builtin.slot, builtin.bytes)])
         .expect("this build has `machine-apple1`, because the test is gated on it")
 }
 
@@ -72,7 +93,8 @@ fn apple1_spinning() -> (Machine, std::sync::Arc<HostObjects>) {
     ]);
     rom[0xfc] = 0x00;
     rom[0xfd] = 0xff;
-    crate::machine::catalog::build_catalog_with_hosts("apple1", &[("rom", &rom)])
+    families()
+        .build("apple1", &[("rom", &rom)])
         .expect("this build has `machine-apple1`, because the test is gated on it")
 }
 
@@ -86,7 +108,7 @@ fn apple1_spinning() -> (Machine, std::sync::Arc<HostObjects>) {
 ))]
 fn script(machine: &mut Machine, hosts: &HostObjects, lines: &[&str]) -> String {
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(hosts),
         // A deadline, so that a bare `cont` — which is interactive and stops
@@ -321,7 +343,7 @@ fn every_command_the_gdbstub_already_answers_is_reachable_here() {
 fn quit_and_its_spellings_end_the_session() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -525,7 +547,7 @@ fn regs_answers_one_register_by_name_and_refuses_one_that_is_not_there() {
 fn step_moves_the_program_counter_and_status_admits_it() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -575,7 +597,7 @@ fn a_step_count_that_is_not_a_count_is_refused() {
 fn a_long_step_can_be_interrupted() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     // "Ctrl-C" arrives while the fourth instruction is being asked about.
     let asked = core::cell::Cell::new(0u32);
     let stop = || {
@@ -735,7 +757,7 @@ fn rewind_puts_the_machine_back_where_it_was() {
     let mut timeline = Timeline::with_default_cadence(recorder);
 
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: Some(&mut timeline),
@@ -790,7 +812,7 @@ fn rewind_puts_the_machine_back_where_it_was() {
 fn a_deadline_bounds_a_cont_that_named_no_span() {
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -815,7 +837,7 @@ fn an_advance_stops_when_the_session_says_to() {
     // the slice boundary rather than at its deadline.
     let (mut machine, hosts) = apple1();
     let mut monitor = Monitor::new();
-    let mut target = MachineTarget::new(&mut machine, crate::host::gdb::arch::all());
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     let mut env = Env {
         hosts: Some(&hosts),
         timeline: None,
@@ -892,18 +914,19 @@ fn pc_at_with_a_diskette() -> (Machine, std::sync::Arc<HostObjects>) {
     // an unbound one is a build error rather than an empty drive.
     let rom = alloc::vec![0x90u8; 128 * 1024];
     let vga = alloc::vec![0x90u8; 32 * 1024];
-    crate::machine::catalog::build_catalog_with_hosts(
-        "pc-at",
-        &[
-            ("bios", &rom),
-            ("vgabios", &vga),
-            ("floppy", &floppy),
-            ("hd0", &[]),
-            ("hd1", &[]),
-            ("cdrom", &[]),
-        ],
-    )
-    .expect("this build has `machine-pc-at`, because the test is gated on it")
+    families()
+        .build(
+            "pc-at",
+            &[
+                ("bios", &rom),
+                ("vgabios", &vga),
+                ("floppy", &floppy),
+                ("hd0", &[]),
+                ("hd1", &[]),
+                ("cdrom", &[]),
+            ],
+        )
+        .expect("this build has `machine-pc-at`, because the test is gated on it")
 }
 
 #[test]
