@@ -30,7 +30,7 @@ impl DebugTarget for Inert {
     fn cpu_path(&self, _cpu: usize) -> TargetResult<&str> {
         Err(TargetError::NoSuchCpu)
     }
-    fn arch(&self, _cpu: usize) -> TargetResult<&'static arch::Arch> {
+    fn arch(&self, _cpu: usize) -> TargetResult<&'static crate::core::debug::Arch> {
         Err(TargetError::NoSuchCpu)
     }
     fn read_registers(&self, _cpu: usize) -> TargetResult<Vec<u8>> {
