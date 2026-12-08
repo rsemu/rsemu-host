@@ -62,9 +62,6 @@ use crate::core::trace::{Channel, Table};
 use crate::machine::Machine;
 
 pub use crate::core::trace::cpu::captured;
-pub use crate::host::trace::compat::{TRACE_HOOKS, install};
-
-mod compat;
 
 /// The name the installed hooks are filed under, beside the cores they
 /// captured. No CPU class is called that.
@@ -110,7 +107,7 @@ pub fn available() -> bool {
 ///
 /// # Errors
 ///
-/// [`Error::Config`](crate::Error::Config) if something else has already
+/// [`Error::Config`](crate::core::Error::Config) if something else has already
 /// claimed this build's capture table under one of the hooks' class names.
 pub fn install_hooks(
     options: &mut crate::machine::BuildOptions,

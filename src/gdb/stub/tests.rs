@@ -43,7 +43,7 @@ static FAKE_CLASS: crate::core::device::DeviceClass = crate::core::device::Devic
     version: 1,
     summary: "a test target",
     properties: &[],
-    construct: |_| Err(crate::Error::State(String::from("not constructible"))),
+    construct: |_| Err(crate::core::Error::State(String::from("not constructible"))),
 };
 
 static FAKE_ARCH: Arch = Arch {

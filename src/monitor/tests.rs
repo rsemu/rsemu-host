@@ -599,7 +599,7 @@ fn a_long_step_can_be_interrupted() {
     let mut monitor = Monitor::new();
     let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
     // "Ctrl-C" arrives while the fourth instruction is being asked about.
-    let asked = core::cell::Cell::new(0u32);
+    let asked = ::core::cell::Cell::new(0u32);
     let stop = || {
         asked.set(asked.get() + 1);
         asked.get() > 3

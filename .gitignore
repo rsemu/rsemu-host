@@ -1,0 +1,7 @@
+/target
+# Library crate — lockfile is excluded so downstream resolution wins.
+/Cargo.lock
+# Written by rsemu-dev's gen-patch.py in CI; locally it lives one level up.
+/.cargo/config.toml
+/testdata/
+/target-*/

@@ -61,8 +61,8 @@ const MAX_CATCHUP_NANOS: u64 = 250_000_000;
 #[derive(Debug)]
 pub struct WindowError(String);
 
-impl core::fmt::Display for WindowError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Display for WindowError {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -116,8 +116,8 @@ pub struct WindowSession {
     refused: Option<(u32, u32)>,
 }
 
-impl core::fmt::Debug for WindowSession {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Debug for WindowSession {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("WindowSession")
             .field("scanout", &self.scanout)
             .field("channel", &self.channel.to_string())
@@ -181,8 +181,8 @@ impl WindowSession {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Config`] if the recorder is already sealed.
-    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::Result<()> {
+    /// [`crate::core::Error::Config`] if the recorder is already sealed.
+    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::core::Result<()> {
         recorder.register(self.channel.clone(), input::sink(&self.feed))
     }
 
@@ -208,7 +208,7 @@ impl WindowSession {
         &mut self,
         machine: &mut Machine,
         mut keep_going: impl FnMut(&mut Machine) -> bool,
-    ) -> crate::Result<()> {
+    ) -> crate::core::Result<()> {
         self.install(machine);
         while self.window.is_open() {
             self.present();

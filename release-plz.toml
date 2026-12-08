@@ -1,0 +1,37 @@
+# release-plz configuration — https://release-plz.dev/docs/config
+#
+# This crate starts at 0.1.0 (rsemu docs/split/design.md §9): a compatible
+# 0.1.x release of a dependency does not force its dependents to re-release.
+#
+# Publication happens only when a release PR is merged, never on an ordinary
+# push: the first releases of the rsemu crates are merged by hand, leaf first,
+# because a crate cannot be published before its rsemu dependencies are.
+
+[workspace]
+release_always = false
+
+[changelog]
+# The first release would otherwise list every commit of rsemu's history that
+# touched these files (they came along with the split), breaking-change labels
+# from rsemu's 0.0.x included. Those are rsemu's changelog's; 0.1.0 says where
+# the crate came from instead. Later releases use release-plz's usual body.
+body = """
+## [{{ version | trim_start_matches(pat="v") }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% if version | trim_start_matches(pat="v") == "0.1.0" %}
+### Added
+
+- First release as a crate of its own, split out of [rsemu](https://github.com/rsemu/rsemu) (`docs/split/design.md`, Phase B). The code's history is rsemu's: see its changelog.
+{% else %}
+{%- for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+
+{% for commit in commits %}
+{%- if commit.scope -%}
+- *({{commit.scope}})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}
+{% else -%}
+- {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}
+{% endif -%}
+{% endfor -%}
+{% endfor %}
+{%- endif %}
+"""

@@ -1,0 +1,13 @@
+name: Release-plz
+
+on:
+  push:
+    branches: [master]
+
+jobs:
+  release-plz:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: rsemu/.github/.github/workflows/release-plz.yml@master
+    secrets: inherit

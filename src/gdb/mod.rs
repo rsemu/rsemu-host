@@ -90,7 +90,6 @@
 //! `docs/system/debug-protocols.md` for why implementing a published wire
 //! protocol from its specification is not a provenance problem.
 
-pub mod arch;
 pub mod packet;
 pub mod stub;
 pub mod target;

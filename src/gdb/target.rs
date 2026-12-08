@@ -43,8 +43,8 @@
 //! Nothing here reaches into a running CPU, and nothing races the scheduler.
 //! See [`super`]'s "Stopping the world", and `tests/gdb_multicpu.rs`.
 
-use core::fmt;
-use core::fmt::Write as _;
+use ::core::fmt;
+use ::core::fmt::Write as _;
 
 use crate::core::clock::GlobalTime;
 use crate::core::device::DeviceClass;
@@ -101,7 +101,7 @@ pub enum TargetError {
         found: u32,
     },
     /// Whatever the machine reported.
-    Machine(crate::Error),
+    Machine(crate::core::Error),
 }
 
 impl TargetError {
@@ -147,8 +147,8 @@ impl fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-impl From<crate::Error> for TargetError {
-    fn from(e: crate::Error) -> TargetError {
+impl From<crate::core::Error> for TargetError {
+    fn from(e: crate::core::Error) -> TargetError {
         TargetError::Machine(e)
     }
 }

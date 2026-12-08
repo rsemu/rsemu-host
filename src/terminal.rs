@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Mutex, Once, OnceLock};
 
-use super::chardev::{CharDevice, CharPort};
+use crate::host::chardev::{CharDevice, CharPort};
 
 /// The byte a user presses to get out: Ctrl-C.
 ///

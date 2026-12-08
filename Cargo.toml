@@ -1,0 +1,188 @@
+[package]
+name          = "rsemu-host"
+version       = "0.1.0"
+edition       = "2024"
+# The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
+rust-version  = "1.91"
+authors       = ["Karpeles Lab Inc."]
+license       = "MIT"
+description   = "Host frontends for the rsemu emulator: gdb stub, monitor, VNC, native window, trace, PNG capture, media loaders"
+repository    = "https://github.com/rsemu/rsemu-host"
+homepage      = "https://github.com/rsemu/rsemu"
+readme        = "README.md"
+keywords      = ["emulator", "emulation", "no_std"]
+categories    = ["emulators", "no-std"]
+# What ships is what a dependent compiles: `src/` and the files it
+# `include_str!`s. Tests, docs, scripts and CI stay in the repository, and so
+# do the in-tree unit-test files, which only `cfg(test)` declares.
+exclude = [
+    "/.github",
+    "/docs",
+    "/scripts",
+    "/tests",
+    "/fuzz",
+    "/benches",
+    "/CLAUDE.md",
+    "/release-plz.toml",
+    "/CHANGELOG.md",
+    "/src/**/tests.rs",
+    "/src/**/tests/",
+    "/src/**/tests_*.rs",
+    "/src/**/*tests.rs",
+    "/src/**/conformance.rs",
+    "/machines/tests",
+]
+
+[dependencies]
+rsemu-core = { version = "0.1", default-features = false }
+fstool = { version = ">=0.4.26, <0.4.28", default-features = false, features = ["gzip", "zstd"], optional = true }
+minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
+oxideav-png = { version = "0.1.12", default-features = false, optional = true }
+
+[dev-dependencies]
+rsemu-dev-pc = { version = "0.1", features = ["machine-pc-at"] }
+rsemu-dev-apple = { version = "0.1", features = ["machine-apple1"] }
+
+[features]
+# `std` is a default feature, as in rsemu: `--no-default-features` is the
+# `no_std` build. A dependent names exactly the components it wants; every
+# component feature has the same name as in rsemu, and a name that belongs to
+# another rsemu crate is forwarded to it (docs/split/design.md §3).
+default = ["std"]
+
+# `core`'s `dev-medium`, forwarded: the code here names it.
+dev-medium = ["rsemu-core/dev-medium"]
+
+# Headless capture in `host::display::png`: a scanout surface as a PNG, and a
+# sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
+# — the only dependency any feature of this crate pulls. Needs `std`.
+display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png"]
+
+# The gdbstub (src/host/gdb): the GDB remote serial protocol over TCP —
+# registers, memory, breakpoints and write watchpoints, a machine's CPUs as GDB
+# threads, and `qXfer:features:read` target descriptions generated from each
+# core's register map, which is what lets gdb debug an architecture it was never
+# compiled to know about. Hand-rolled TCP and packet parsing on `std::net`; no
+# external crates. Needs `std`, and a CPU feature to have anything to debug.
+gdb = ["std"]
+
+# The name `machine-apple1`, which `rsemu-dev-apple` owns: a flag here, because the code
+# here checks it; `rsemu-dev-apple` turns it on in this crate where it depends on it.
+machine-apple1 = []
+
+# The name `machine-pc-at`, which `rsemu-dev-pc` owns: a flag here, because the code
+# here checks it; `rsemu-dev-pc` turns it on in this crate where it depends on it.
+machine-pc-at = ["dev-medium"]
+
+# Amiga ADF disk images as a media source (src/host/media/adf.rs):
+# `--media df0=adf:<disk.adf>` checks the length and says whether the boot block
+# will boot, and `--media df0=adf:<dvd.iso>,disk=<name>` reads the disk straight
+# out of an Amiga Forever disc image, nothing extracted. The disk that results
+# is a copy -- the guest's writes stay in the session -- and `--drive df0=` is
+# the spelling that writes through. Encoding the sectors into the MFM a drive
+# presents is the floppy's job, not this feature's (`dev-amiga-floppy`); a plain
+# path to an .adf works without this. Written from the Amiga ROM Kernel
+# Reference Manual: Devices, Appendix C, and ECMA-119. Adds `fstool` (MIT,
+# first-party) and `std`, as `media-kickstart` does, for the same reason.
+media-adf = ["std", "dep:fstool"]
+
+# Amiga Kickstart ROMs as a **media source** (src/host/media/kickstart.rs):
+# `--media firmware=kickstart:<file>` decodes what the user already owns and
+# binds the plain bytes to a media slot, so nothing below `host/` learns a new
+# type and no device learns a container format.
+#
+# Three things, all of which a user's own Amiga Forever installation needs:
+#
+#   * **The ROM header and its checksum.** A Kickstart is a 32-bit
+#     one's-complement sum with end-around carry over every big-endian longword,
+#     and a good image sums to $FFFFFFFF. A ROM that fails it is refused, loudly,
+#     rather than left to misbehave on a board later. The footer's size longword
+#     is what says whether there is a checksum at all, which is the only rule
+#     that holds across Cloanto's set -- expansion and bootstrap ROMs share the
+#     `.rom` extension and carry no footer.
+#   * **`AMIROMTYPE1`.** Cloanto's keyed container: eleven ASCII bytes then the
+#     image XORed with a cycling `rom.key`. The key is the user's, found beside
+#     the ROM or named with `,key=<file>`. rsemu never carries one, never caches
+#     a decoded image, and never copies either anywhere.
+#   * **The DVD image.** `,rom=<name>` reads straight out of an Amiga Forever
+#     disc through `fstool`'s ISO 9660 module, key included, with nothing
+#     extracted by hand first. That is the whole reason this pulls `fstool`:
+#     the flagship case is a 1.7 GB ISO that must not be read into memory to
+#     find one 512 KiB file inside it.
+#
+# Written from the Amiga Hardware Reference Manual (Commodore-Amiga), Cloanto's
+# published description of the format, and ECMA-119 for where `CD001` sits. No
+# Amiga emulator source was opened: WinUAE, FS-UAE, UAE, vAmiga and Hatari are
+# GPL, and AROS is weak-copyleft MPL-derived -- a binary we run, never a source
+# we read (ROADMAP.md §1).
+#
+# Adds `fstool` (Karpelès Lab, MIT -- permitted, and already what `dev-blk`
+# uses), and `std`, because reading a file is the point.
+media-kickstart = ["std", "dep:fstool"]
+
+# The monitor console (src/host/monitor): an interactive prompt on a stopped
+# machine — the device tree and one device's whole current state, the memory
+# map, the clock forest's rates and positions, the wire graph, the scheduler's
+# queue, guest memory read and written through `MemAttrs::debug`, snapshots,
+# rewind, and the `--trace` counters live rather than at the end of a run.
+# `rsemu monitor <machine>`, or `rsemu run <machine> --mon`
+# (docs/system/monitor.md; `ROADMAP.md` §8 "Console/monitor", phase 9).
+#
+# **Implies `gdb`, and that is the point.** A monitor needs the same three
+# things a debugger does — a register map per CPU class, an MMU-aware read that
+# sets `MemAttrs::debug`, and a stepper — and `host::gdb::target` already has
+# all three behind `MachineTarget`. A second copy would be a second register
+# table to keep honest against every core's snapshot layout, and the drift would
+# be invisible until somebody compared the two. So the console builds on that
+# target and *forwards* the eight commands GDB's `qRcmd` packet already answers,
+# which is why `monitor map` inside gdb and `map` at this prompt are one answer
+# and not two. Needs `std` for a terminal and a file; adds no dependency.
+monitor = ["std", "gdb"]
+
+# Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
+# every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
+std = ["rsemu-core/std"]
+
+# `core`'s `trace`, forwarded: the code here names it.
+trace = ["rsemu-core/trace"]
+
+# The VNC server (src/host/vnc): the RFB protocol over TCP — the handshake, the
+# pixel-format negotiation, Raw-encoded framebuffer updates with row-band damage
+# tracking, the DesktopSize pseudo-encoding, and keyboard and pointer input fed
+# back through `host::input`. This is `ROADMAP.md` §8's "highest-value frontend"
+# and the reason is the dependency policy: a window needs a GUI toolkit and
+# every one of them is forbidden, whereas this needs a socket, a framebuffer and
+# a scan-code table. Implemented from RFC 6143 and nothing else; hand-rolled TCP
+# on `std::net`, no external crates, no thread per connection. Needs `std`, and
+# a display device to have anything to show.
+vnc = ["std"]
+
+# A native window onto the machine's display (src/host/window, `--window`):
+# the same loop as `vnc` -- slices of virtual time, input posted through the
+# recorder, real-time pacing from the rate controller -- presented through
+# `minifb` instead of a socket. **Breaks the dependency policy on purpose and
+# says so**: it is the one GUI crate allowed in, opt-in only, like the
+# Hypervisor.framework and WHPX backends. Needs `std`.
+window = ["std", "dep:minifb"]
+
+[lints.rust]
+# Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
+unsafe_code       = "deny"
+missing_docs      = "warn"
+unreachable_pub   = "warn"
+
+[lints.clippy]
+# Guest arithmetic wraps by definition, so the intent is spelled out at every
+# site rather than inherited from the build profile.
+arithmetic_side_effects = "allow"
+
+# See rsemu's Cargo.toml: full DWARF makes the test binaries enormous.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

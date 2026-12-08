@@ -56,7 +56,7 @@
 #[cfg(test)]
 mod tests;
 
-use core::fmt::Write as _;
+use ::core::fmt::Write as _;
 
 use crate::core::clock::GlobalTime;
 use crate::core::hosts::HostObjects;
@@ -65,7 +65,7 @@ use crate::core::sched::EventTarget;
 use crate::core::trace::Channel;
 use crate::machine::{Machine, Timeline};
 
-use super::gdb::{DebugTarget, MachineTarget};
+use crate::host::gdb::{DebugTarget, MachineTarget};
 
 /// How much virtual time one slice of an advance covers.
 ///
@@ -160,8 +160,8 @@ pub struct Env<'a> {
     pub interrupted: Option<&'a dyn Fn() -> bool>,
 }
 
-impl core::fmt::Debug for Env<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Debug for Env<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         // By hand because a closure has no `Debug`; what it is said to be is
         // whether there is one.
         f.debug_struct("Env")
@@ -956,7 +956,7 @@ fn pointer(env: &Env<'_>, args: &[&str]) -> String {
             "this session has no input channel (it needs deterministic threading)\n",
         );
     };
-    let parse = |i: usize, default: Option<u32>| -> core::result::Result<u32, String> {
+    let parse = |i: usize, default: Option<u32>| -> ::core::result::Result<u32, String> {
         match args.get(i) {
             Some(w) => parse_number(w).map_err(|_| format!("`{w}` is not a number\n")),
             None => default.ok_or_else(|| String::from("usage: pointer <x> <y> [buttons]\n")),
@@ -1006,7 +1006,7 @@ fn key(env: &Env<'_>, args: &[&str]) -> String {
 }
 
 /// Decimal, or hex with `0x`.
-fn parse_number(w: &str) -> core::result::Result<u32, core::num::ParseIntError> {
+fn parse_number(w: &str) -> ::core::result::Result<u32, ::core::num::ParseIntError> {
     match w.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16),
         None => w.parse(),
@@ -1105,7 +1105,7 @@ fn rewind(target: &mut MachineTarget<'_>, env: &mut Env<'_>, span: Option<&str>)
 /// `trace [channel…]` — the counters, now, in the same two columns `--trace`
 /// writes at the end of a run.
 fn trace(machine: &Machine, env: &Env<'_>, args: &[&str]) -> String {
-    if !super::trace::available() {
+    if !crate::host::trace::available() {
         return String::from("this build has no counters; rebuild with the `trace` feature\n");
     }
     let Some(hosts) = env.hosts else {
@@ -1132,7 +1132,7 @@ fn trace(machine: &Machine, env: &Env<'_>, args: &[&str]) -> String {
         }
         chosen
     };
-    super::trace::collect(machine, hosts, &channels).render()
+    crate::host::trace::collect(machine, hosts, &channels).render()
 }
 
 // ---------------------------------------------------------------------------
@@ -1190,7 +1190,7 @@ fn bytes_of(words: &[&str]) -> Result<Vec<u8>, String> {
     }
     let mut bytes = Vec::with_capacity(joined.len() / 2);
     for pair in joined.as_bytes().chunks(2) {
-        let text = core::str::from_utf8(pair).unwrap_or("");
+        let text = ::core::str::from_utf8(pair).unwrap_or("");
         bytes.push(u8::from_str_radix(text, 16).map_err(|_| format!("`{text}` is not a byte\n"))?);
     }
     Ok(bytes)

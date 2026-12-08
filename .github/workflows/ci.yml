@@ -1,0 +1,18 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    # fmt, clippy, tests, the no_std gate, wasm, cross-target checks, the
+    # dependency policy and docs: shared by every rsemu crate.
+    uses: rsemu/.github/.github/workflows/crate-ci.yml@master
+

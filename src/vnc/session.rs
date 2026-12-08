@@ -130,8 +130,8 @@ pub struct VncSession {
     captured: u64,
 }
 
-impl core::fmt::Debug for VncSession {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Debug for VncSession {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("VncSession")
             .field("server", &self.server)
             .field("scanout", &self.scanout)
@@ -198,8 +198,8 @@ impl VncSession {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Config`] if the recorder is already sealed.
-    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::Result<()> {
+    /// [`crate::core::Error::Config`] if the recorder is already sealed.
+    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::core::Result<()> {
         recorder.register(self.channel.clone(), input::sink(&self.feed))
     }
 
