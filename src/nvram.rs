@@ -282,7 +282,24 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rsemu-nvram-{}-{name}", std::process::id()));
+        // `std::env::temp_dir` panics on WASI ("not supported by WASI yet");
+        // the threaded wasm suite's runner maps the host's `/` in, so `TMPDIR`
+        // or `/tmp` is a real directory there.
+        let base = if cfg!(target_os = "wasi") {
+            std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+        } else {
+            std::env::temp_dir()
+        };
+        // And `std::process::id` panics there too ("no pids on this
+        // platform"): the clock tells two runs apart instead.
+        let run = if cfg!(target_os = "wasi") {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        } else {
+            u128::from(std::process::id())
+        };
+        let dir = base.join(format!("rsemu-nvram-{run}-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
