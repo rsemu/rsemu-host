@@ -66,6 +66,10 @@ pub mod terminal;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod media;
 
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod nvram;
+
 pub mod display {
     //! Display output: the seam (`rsemu_core::host::display`), re-exported, plus
     //! the PNG writer.
@@ -89,6 +93,8 @@ pub(crate) mod host {
     pub(crate) use crate::media;
     #[cfg(feature = "monitor")]
     pub(crate) use crate::monitor;
+    #[cfg(feature = "std")]
+    pub(crate) use crate::nvram;
     #[cfg(feature = "std")]
     pub(crate) use crate::terminal;
     pub(crate) use crate::trace;
