@@ -1,5 +1,10 @@
 # rsemu-host
 
+[![CI](https://github.com/rsemu/rsemu-host/actions/workflows/ci.yml/badge.svg)](https://github.com/rsemu/rsemu-host/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rsemu-host.svg)](https://crates.io/crates/rsemu-host)
+[![docs.rs](https://img.shields.io/docsrs/rsemu-host)](https://docs.rs/rsemu-host)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Host frontends for the rsemu emulator: gdb stub, monitor, VNC, native window, trace, PNG capture, media loaders.
 
 Part of [rsemu](https://github.com/rsemu/rsemu), a multiplatform emulator in
