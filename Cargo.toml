@@ -34,14 +34,14 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.1", default-features = false }
+rsemu-core = { version = "0.2", default-features = false }
 fstool = { version = ">=0.4.26, <0.4.28", default-features = false, features = ["gzip", "zstd"], optional = true }
 minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
 oxideav-png = { version = "0.1.12", default-features = false, optional = true }
 
 [dev-dependencies]
-rsemu-dev-pc = { version = "0.1", features = ["machine-pc-at"] }
-rsemu-dev-apple = { version = "0.1", features = ["machine-apple1"] }
+rsemu-dev-pc = { version = "0.2", features = ["machine-pc-at"] }
+rsemu-dev-apple = { version = "0.2", features = ["machine-apple1"] }
 
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the
