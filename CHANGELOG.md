@@ -10,6 +10,14 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.0](https://github.com/rsemu/rsemu-host/compare/v0.1.0...v0.2.0) - 2026-12-11
+
+### Other
+
+- start the 0.2 series with rsemu-core 0.2
+- ask for every rsemu crate at 0.2
+- *(cli)* build nvram scratch paths that WASI can make
+- place host/nvram in the host crate of the split map
 ## [0.1.0](https://github.com/rsemu/rsemu-host/releases/tag/v0.1.0) - 2026-12-09
 
 ### Added
