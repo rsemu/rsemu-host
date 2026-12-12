@@ -18,8 +18,8 @@ browser frontend over all of them.
 
 ```toml
 [dependencies]
-rsemu-core = { version = "0.1", features = ["std"] }
-rsemu-host = { version = "0.1", features = ["std"] }
+rsemu-core = { version = "0.2", features = ["std"] }
+rsemu-host = { version = "0.2", features = ["std"] }
 ```
 
 A device family is used through `rsemu_core::machine::Catalog`:
