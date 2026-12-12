@@ -42,6 +42,17 @@ oxideav-png = { version = "0.1.12", default-features = false, optional = true }
 [dev-dependencies]
 rsemu-dev-pc = { version = "0.2", features = ["machine-pc-at"] }
 rsemu-dev-apple = { version = "0.2", features = ["machine-apple1"] }
+# What the integration tests debug and display (see tests/common/mod.rs): a
+# Cortex-M core on an inline board, an STM32's flash under it, a RISC-V hart
+# beside a 6502, `riscv-virt` on its translating engines, and the USB mouse a
+# VNC pointer drives, and the bus fabrics they sit on.
+rsemu-bus = { version = "0.2", features = ["bus-usb"] }
+rsemu-cpu-arm = { version = "0.2", features = ["cpu-arm-v7m"] }
+rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
+rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
+rsemu-dev-platform = { version = "0.2", features = ["machine-riscv-virt", "cpu-riscv-lift", "jit"] }
+rsemu-dev-stm32 = { version = "0.2", features = ["dev-stm32-flash"] }
+rsemu-dev-usb = { version = "0.2", features = ["dev-usb-hid"] }
 
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the
