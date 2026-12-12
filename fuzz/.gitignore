@@ -1,0 +1,9 @@
+# Build output and coverage profiles are per-machine.
+target
+coverage
+# The lockfile is per-machine too: this package ships nothing, so pinning its
+# external dependencies buys nothing and only creates merge conflicts.
+Cargo.lock
+# `corpus/` and `artifacts/` are deliberately NOT ignored: the seeds are part
+# of the repository; libFuzzer's own additions to the corpus should be
+# committed only when they are minimised and add real coverage.
