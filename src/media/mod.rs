@@ -32,7 +32,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
+use rsemu_core::error::{Error, Result};
 
 #[cfg(feature = "media-kickstart")]
 #[cfg_attr(docsrs, doc(cfg(feature = "media-kickstart")))]

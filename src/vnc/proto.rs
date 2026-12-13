@@ -1,7 +1,7 @@
 //! RFB messages: the bytes, and nothing else (RFC 6143).
 //!
 //! No sockets, no machine, no `Surface` — the same split
-//! [`gdb::packet`](crate::host::gdb::packet) has, and for the same reason: the
+//! [`gdb::packet`](crate::gdb::packet) has, and for the same reason: the
 //! protocol is then testable against a `Vec<u8>` and the session loop is
 //! testable against a fake protocol.
 //!
@@ -181,7 +181,7 @@ const fn channel_fits(max: u16, shift: u8, bits_per_pixel: u8) -> bool {
 
 /// The RFB PIXEL_FORMAT structure (§7.4).
 ///
-/// Distinct from [`display::PixelFormat`](crate::host::display::PixelFormat),
+/// Distinct from [`display::PixelFormat`](rsemu_core::host::display::PixelFormat),
 /// which names a *memory layout* out of a short list. This one is what the
 /// protocol actually carries: an arbitrary true-colour packing the client is
 /// allowed to invent, and which the server has to honour rather than choose.
@@ -215,7 +215,7 @@ impl PixelFormat {
     ///
     /// That is `0x00RRGGBB` in a little-endian word, which is the bytes `B G R
     /// x` in memory — the same order
-    /// [`display::PixelFormat::BGRA8888`](crate::host::display::PixelFormat::BGRA8888)
+    /// [`display::PixelFormat::BGRA8888`](rsemu_core::host::display::PixelFormat::BGRA8888)
     /// names, so the common case is a row copy rather than a per-pixel repack.
     /// Every client understands it, and most ask for exactly it back.
     pub const DEFAULT: PixelFormat = PixelFormat {

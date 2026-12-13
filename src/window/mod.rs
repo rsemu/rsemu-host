@@ -38,13 +38,13 @@ use std::time::Duration;
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 
-use crate::core::clock::GlobalTime;
-use crate::core::record::Channel;
-use crate::core::sched::{Pace, RateControl};
-use crate::host::clock::MonotonicClock;
-use crate::host::display::{PixelFormat, Scanout, Surface};
-use crate::host::input::{self, Feed, InputEvent, InputSink, Keysym};
-use crate::machine::Machine;
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::host::clock::MonotonicClock;
+use rsemu_core::host::display::{PixelFormat, Scanout, Surface};
+use rsemu_core::host::input::{self, Feed, InputEvent, InputSink, Keysym};
+use rsemu_core::machine::Machine;
+use rsemu_core::record::Channel;
+use rsemu_core::sched::{Pace, RateControl};
 
 /// How much virtual time one turn advances: one frame at 60 Hz, as
 /// [`super::vnc`]'s `SLICE` and for the same reasons.
@@ -181,8 +181,8 @@ impl WindowSession {
     ///
     /// # Errors
     ///
-    /// [`crate::core::Error::Config`] if the recorder is already sealed.
-    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::core::Result<()> {
+    /// [`rsemu_core::Error::Config`] if the recorder is already sealed.
+    pub fn attach(&self, recorder: &rsemu_core::record::Recorder) -> rsemu_core::Result<()> {
         recorder.register(self.channel.clone(), input::sink(&self.feed))
     }
 
@@ -208,7 +208,7 @@ impl WindowSession {
         &mut self,
         machine: &mut Machine,
         mut keep_going: impl FnMut(&mut Machine) -> bool,
-    ) -> crate::core::Result<()> {
+    ) -> rsemu_core::Result<()> {
         self.install(machine);
         while self.window.is_open() {
             self.present();
@@ -239,7 +239,7 @@ impl WindowSession {
     fn install(&self, machine: &mut Machine) {
         let clock = MonotonicClock::new();
         let now_host = {
-            use crate::core::sched::HostClock;
+            use rsemu_core::sched::HostClock;
             clock.monotonic_nanos()
         };
         let now = machine.now();

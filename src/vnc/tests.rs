@@ -13,8 +13,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use crate::host::display::{PixelFormat as SurfaceFormat, Surface};
-use crate::host::input::{InputEvent, Keysym};
+use rsemu_core::host::display::{PixelFormat as SurfaceFormat, Surface};
+use rsemu_core::host::input::{InputEvent, Keysym};
 
 use super::proto::{self, ClientMessage, PixelFormat, Version, client_msg, encoding};
 use super::{MAX_CLIENTS, VncServer};

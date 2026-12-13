@@ -20,9 +20,8 @@ What differs in a split crate:
   (`--no-default-features --features std`) reaches only `rsemu-*` crates, and
   every direct dependency is an `rsemu-*` crate or on CLAUDE.md's permitted
   list.
-- Import sibling APIs directly. Existing internal paths such as
-  `crate::core` can refer to private aliases in `src/lib.rs`. Library
-  code must stay independent of the `rsemu` frontend.
+- Import sibling APIs directly. Library code must stay independent of the
+  `rsemu` frontend.
 - Feature names are rsemu's. A feature of another rsemu crate that the code
   here names is declared here too and forwarded to that crate.
 - A change that spans crates lands bottom-up: the dependency first, released,

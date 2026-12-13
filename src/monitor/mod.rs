@@ -20,7 +20,7 @@
 //! # The scheduler still owns time
 //!
 //! Nothing here advances a machine except [`Monitor::advance`], and that calls
-//! [`Machine::run_until`](crate::machine::Machine::run_until) in ten-millisecond
+//! [`Machine::run_until`](rsemu_core::machine::Machine::run_until) in ten-millisecond
 //! slices — the same call, and the same slice, as `rsemu run --headless`.
 //! `run_until` is additive (`ROADMAP.md` §11.6), so a span taken in pieces and
 //! the same span taken whole reach the same state: a session that types
@@ -36,7 +36,7 @@
 //! # Looking never changes anything
 //!
 //! Every memory read goes through [`MachineTarget`], whose single attribute
-//! constructor starts from [`MemAttrs::DEBUG`](crate::core::space::MemAttrs).
+//! constructor starts from [`MemAttrs::DEBUG`](rsemu_core::space::MemAttrs).
 //! That is the whole reason `MemAttrs::debug` exists: an inspection must not pop
 //! a FIFO, clear a status bit or advance a pointer. `tests/cli_monitor.rs`
 //! checks it against a device that would otherwise do exactly that.
@@ -58,14 +58,14 @@ mod tests;
 
 use ::core::fmt::Write as _;
 
-use crate::core::clock::GlobalTime;
-use crate::core::hosts::HostObjects;
-use crate::core::props::parse_duration;
-use crate::core::sched::EventTarget;
-use crate::core::trace::Channel;
-use crate::machine::{Machine, Timeline};
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::hosts::HostObjects;
+use rsemu_core::machine::{Machine, Timeline};
+use rsemu_core::props::parse_duration;
+use rsemu_core::sched::EventTarget;
+use rsemu_core::trace::Channel;
 
-use crate::host::gdb::{DebugTarget, MachineTarget};
+use crate::gdb::{DebugTarget, MachineTarget};
 
 /// How much virtual time one slice of an advance covers.
 ///
@@ -146,8 +146,8 @@ pub struct Env<'a> {
     /// this session registered on it, so a scripted touch is recorded and
     /// replayed like a VNC client's.
     pub input: Option<(
-        alloc::sync::Arc<crate::core::record::Recorder>,
-        crate::core::record::Channel,
+        alloc::sync::Arc<rsemu_core::record::Recorder>,
+        rsemu_core::record::Channel,
     )>,
     /// Whether the session has been asked to stop — a caught signal, in the
     /// CLI.
@@ -724,8 +724,8 @@ fn device(machine: &Machine, path: Option<&str>) -> String {
 fn find_bay(
     machine: &Machine,
     spec: &str,
-) -> Result<(crate::dev::medium::MediaPort, String), String> {
-    use crate::dev::medium;
+) -> Result<(rsemu_core::dev::medium::MediaPort, String), String> {
+    use rsemu_core::dev::medium;
 
     let (path, wanted) = match spec.split_once(':') {
         Some((path, bay)) => (path, Some(bay)),
@@ -755,7 +755,7 @@ fn find_bay(
 
 /// The bay names of a device, for a message that has to list them.
 #[cfg(feature = "dev-medium")]
-fn names_of(bays: &[crate::dev::medium::MediaBay]) -> String {
+fn names_of(bays: &[rsemu_core::dev::medium::MediaBay]) -> String {
     bays.iter()
         .map(|b| format!("`{}`", b.name))
         .collect::<Vec<_>>()
@@ -765,7 +765,7 @@ fn names_of(bays: &[crate::dev::medium::MediaBay]) -> String {
 /// `media` — every removable bay in the machine and what is in it.
 #[cfg(feature = "dev-medium")]
 fn media(machine: &Machine) -> String {
-    let attached = crate::dev::medium::attached(machine);
+    let attached = rsemu_core::dev::medium::attached(machine);
     if attached.is_empty() {
         return String::from(
             "this machine has no removable media — no device in it publishes a bay\n",
@@ -822,12 +822,12 @@ fn insert(machine: &Machine, args: &[&str]) -> String {
     // The same reader `--media` uses, so a scheme works here too: `insert df0
     // adf:/path/to/disks.iso,disk=Workbench` is the whole point of it being
     // one function rather than a `std::fs::read`.
-    let loaded = match crate::host::media::read(file) {
+    let loaded = match crate::media::read(file) {
         Ok(loaded) => loaded,
         Err(e) => return format!("{e}\n"),
     };
     let described = loaded.note.clone().unwrap_or_else(|| String::from(file));
-    let bytes = crate::dev::medium::from_bytes(&loaded.bytes);
+    let bytes = rsemu_core::dev::medium::from_bytes(&loaded.bytes);
     match port.insert(&bay, bytes, protect) {
         Ok(()) => format!(
             "{spec}: {described}\n\
@@ -967,7 +967,7 @@ fn pointer(env: &Env<'_>, args: &[&str]) -> String {
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
         _ => return String::from("buttons is a byte\n"),
     };
-    let event = crate::host::input::InputEvent::Pointer { x, y, buttons };
+    let event = rsemu_core::host::input::InputEvent::Pointer { x, y, buttons };
     match recorder.post(channel, &event.encode()) {
         Ok(_) => String::new(),
         Err(e) => format!("{e}\n"),
@@ -995,8 +995,8 @@ fn key(env: &Env<'_>, args: &[&str]) -> String {
         "up" => false,
         _ => return String::from("usage: key <keysym> <down|up>\n"),
     };
-    let event = crate::host::input::InputEvent::Key {
-        keysym: crate::host::input::Keysym(sym),
+    let event = rsemu_core::host::input::InputEvent::Key {
+        keysym: rsemu_core::host::input::Keysym(sym),
         down,
     };
     match recorder.post(channel, &event.encode()) {
@@ -1105,7 +1105,7 @@ fn rewind(target: &mut MachineTarget<'_>, env: &mut Env<'_>, span: Option<&str>)
 /// `trace [channel…]` — the counters, now, in the same two columns `--trace`
 /// writes at the end of a run.
 fn trace(machine: &Machine, env: &Env<'_>, args: &[&str]) -> String {
-    if !crate::host::trace::available() {
+    if !crate::trace::available() {
         return String::from("this build has no counters; rebuild with the `trace` feature\n");
     }
     let Some(hosts) = env.hosts else {
@@ -1132,7 +1132,7 @@ fn trace(machine: &Machine, env: &Env<'_>, args: &[&str]) -> String {
         }
         chosen
     };
-    crate::host::trace::collect(machine, hosts, &channels).render()
+    crate::trace::collect(machine, hosts, &channels).render()
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,7 +1232,7 @@ fn hex_of(bytes: &[u8]) -> String {
 /// that to 1789772.7 is exactly the lie `CLAUDE.md`'s no-floats-in-the-time-path
 /// rule exists to prevent — the monitor is a place people read numbers off, so
 /// it prints the number the machine actually has.
-fn hz_of(rate: crate::core::clock::Rational) -> String {
+fn hz_of(rate: rsemu_core::clock::Rational) -> String {
     if rate.den() == 1 {
         format!("{} Hz", rate.num())
     } else {

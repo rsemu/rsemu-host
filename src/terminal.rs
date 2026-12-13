@@ -29,7 +29,7 @@
 //! Raw mode is restored by [`Terminal`]'s `Drop`, and by [`restore`] on the two
 //! ways out that never reach a `Drop`:
 //!
-//! * **A second shutdown signal.** [`signal`](super::signal) hands the first
+//! * **A second shutdown signal.** [`signal`](rsemu_core::host::signal) hands the first
 //!   one to the run loop and, by design, lets the second kill the process. A
 //!   run loop therefore calls [`restore`] as soon as it sees the first, before
 //!   it starts flushing — so the kill, if it comes, leaves a cooked terminal.
@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Mutex, Once, OnceLock};
 
-use crate::host::chardev::{CharDevice, CharPort};
+use rsemu_core::host::chardev::{CharDevice, CharPort};
 
 /// The byte a user presses to get out: Ctrl-C.
 ///
@@ -232,7 +232,7 @@ impl Terminal {
     /// **A recorded session does not use this one.** Feeding the port here
     /// decides *when* a keystroke arrives, and that instant would be a host
     /// scheduling artefact rather than a point on the guest's timeline — the
-    /// thing [`core::record`](crate::core::record) exists to stop. A caller
+    /// thing [`core::record`](rsemu_core::record) exists to stop. A caller
     /// with a recorder attached posts through
     /// [`typed`](Terminal::typed) instead and lets the machine deliver at a
     /// round boundary; [`printed`](Terminal::printed) is the other half, and is
@@ -245,7 +245,7 @@ impl Terminal {
     ///
     /// The input half of [`pump`](Terminal::pump), split out so a recorded
     /// session can post the bytes to a
-    /// [`Recorder`](crate::core::record::Recorder) rather than push them into a
+    /// [`Recorder`](rsemu_core::record::Recorder) rather than push them into a
     /// port. `take` reports how many of the chunk it accepted, which is what
     /// the return value adds up — a run loop uses it to notice that a piped
     /// script has gone quiet.

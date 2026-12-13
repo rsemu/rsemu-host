@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use oxideav_png::{EncodeOptions, Plane, PngImage, PngPixelFormat, encode_apng};
 
 use super::{PixelFormat, Surface};
-use crate::core::error::{Error, Result};
+use rsemu_core::error::{Error, Result};
 
 /// Encode one surface as a PNG file.
 ///

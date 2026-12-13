@@ -1,7 +1,7 @@
 use super::*;
-use crate::core::debug::{Arch, Feature, RegDesc, RegType};
-use crate::host::gdb::packet::Framer;
-use crate::host::gdb::target::{MemKind, MemRegion, TargetResult, WatchSupport};
+use crate::gdb::packet::Framer;
+use crate::gdb::target::{MemKind, MemRegion, TargetResult, WatchSupport};
+use rsemu_core::debug::{Arch, Feature, RegDesc, RegType};
 
 /// A target with no machine behind it: two "CPUs" with four bytes of state
 /// each and a 256-byte memory. Enough to drive every packet, and it makes
@@ -38,12 +38,12 @@ static FAKE_REGS: &[RegDesc] = &[
     },
 ];
 
-static FAKE_CLASS: crate::core::device::DeviceClass = crate::core::device::DeviceClass {
+static FAKE_CLASS: rsemu_core::device::DeviceClass = rsemu_core::device::DeviceClass {
     name: "cpu.fake",
     version: 1,
     summary: "a test target",
     properties: &[],
-    construct: |_| Err(crate::core::Error::State(String::from("not constructible"))),
+    construct: |_| Err(rsemu_core::Error::State(String::from("not constructible"))),
 };
 
 static FAKE_ARCH: Arch = Arch {
@@ -210,8 +210,8 @@ impl DebugTarget for FakeTarget {
 /// over loopback because that is where the level is computed.
 #[test]
 fn a_session_tells_its_target_when_it_has_the_machine_stopped() {
-    use crate::host::gdb::packet::frame;
-    use crate::host::gdb::{GdbServer, Progress};
+    use crate::gdb::packet::frame;
+    use crate::gdb::{GdbServer, Progress};
     use std::io::Write;
 
     let mut server = GdbServer::bind(":0").expect("bind");

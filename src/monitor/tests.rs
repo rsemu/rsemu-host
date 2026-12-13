@@ -16,13 +16,13 @@ use super::*;
     feature = "machine-apple1",
     all(feature = "machine-pc-at", feature = "dev-medium")
 ))]
-fn families() -> &'static crate::machine::Catalog {
-    static FAMILIES: std::sync::OnceLock<crate::machine::Catalog> = std::sync::OnceLock::new();
+fn families() -> &'static rsemu_core::machine::Catalog {
+    static FAMILIES: std::sync::OnceLock<rsemu_core::machine::Catalog> = std::sync::OnceLock::new();
     FAMILIES.get_or_init(|| {
-        let mut c = crate::machine::Catalog::new();
-        crate::dev::apple::register(&mut c).expect("the Apple family composes");
+        let mut c = rsemu_core::machine::Catalog::new();
+        rsemu_dev_apple::register(&mut c).expect("the Apple family composes");
         #[cfg(feature = "machine-pc-at")]
-        crate::dev::pc::register(&mut c).expect("the PC family composes");
+        rsemu_dev_pc::register(&mut c).expect("the PC family composes");
         c
     })
 }
@@ -222,7 +222,7 @@ fn a_register_reads_little_endian_because_the_chunk_encoding_is() {
 
 #[test]
 fn a_rate_is_printed_exactly_and_never_as_a_float() {
-    use crate::core::clock::Rational;
+    use rsemu_core::clock::Rational;
     // 39375000/22 Hz is an NTSC 6502 and 1789772.7 Hz is a lie about it —
     // `CLAUDE.md`'s no-floats-in-the-time-path rule, applied to the place
     // people actually read the number off.
@@ -413,9 +413,9 @@ fn an_inspection_leaves_a_waiting_keystroke_exactly_where_it_was() {
     // clears the key-waiting flag in `$D011` when the guest reads the key out
     // of `$D010`; a monitor that read the same byte the same way would consume
     // the keystroke and the guest would never see it.
-    use crate::core::space::MemAttrs;
-    use crate::core::value::Width;
-    use crate::host::chardev::ports;
+    use rsemu_core::host::chardev::ports;
+    use rsemu_core::space::MemAttrs;
+    use rsemu_core::value::Width;
 
     let (mut machine, hosts) = apple1_spinning();
     // Let the ROM configure the PIA — until `CRA` has the DDR-access bit, a
@@ -746,8 +746,8 @@ fn rewind_without_a_timeline_says_which_sessions_have_one() {
 #[cfg(feature = "machine-apple1")]
 #[test]
 fn rewind_puts_the_machine_back_where_it_was() {
-    use crate::core::record::Recorder;
-    use crate::machine::Timeline;
+    use rsemu_core::machine::Timeline;
+    use rsemu_core::record::Recorder;
 
     let (mut machine, hosts) = apple1();
     let recorder = std::sync::Arc::new(Recorder::recording());
@@ -865,9 +865,9 @@ fn an_advance_stops_when_the_session_says_to() {
 #[cfg(all(feature = "machine-apple1", feature = "trace"))]
 #[test]
 fn trace_renders_the_same_table_the_flag_writes() {
-    use crate::core::trace::Channel;
+    use rsemu_core::trace::Channel;
 
-    crate::host::trace::enable(&[Channel::SCHED]);
+    crate::trace::enable(&[Channel::SCHED]);
     let (mut machine, hosts) = apple1();
     let out = script(&mut machine, &hosts, &["run 50ms", "trace sched"]);
     assert!(

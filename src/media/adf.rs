@@ -54,7 +54,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use std::path::PathBuf;
 
-use crate::core::error::{Error, Result};
+use rsemu_core::error::{Error, Result};
 
 /// A double-density ADF: 1760 sectors of 512 bytes.
 pub const ADF_BYTES: usize = 80 * 2 * 11 * 512;

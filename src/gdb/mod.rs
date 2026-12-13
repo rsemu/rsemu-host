@@ -15,7 +15,7 @@
 //! | Module | Covers |
 //! | --- | --- |
 //! | [`packet`] | framing, checksums, `+`/`-`, escapes, run-length encoding |
-//! | [`arch`] | per-CPU register maps and the `qXfer:features:read` XML |
+//! | [`rsemu_core::debug`] | per-CPU register maps and the `qXfer:features:read` XML |
 //! | [`target`] | the [`DebugTarget`] seam, the memory map, and a [`Machine`] behind it |
 //! | [`stub`] | the protocol: one packet in, one reply out |
 //! | this module | the listener, the session loop, and [`serve`] |
@@ -30,7 +30,7 @@
 //! Reading a device register from GDB must not acknowledge an interrupt, pop a
 //! FIFO or advance a pointer. There is exactly one constructor for access
 //! attributes in this subsystem — [`target::debug_attrs`] — and it starts from
-//! [`MemAttrs::DEBUG`](crate::core::space::MemAttrs::DEBUG). Nothing else here
+//! [`MemAttrs::DEBUG`](rsemu_core::space::MemAttrs::DEBUG). Nothing else here
 //! builds a `MemAttrs`, so honouring the invariant is a property of the code's
 //! shape rather than of everyone remembering.
 //!
@@ -54,7 +54,7 @@
 //! and there is no instant at which a packet is answered while a guest core is
 //! mid-instruction. The stub therefore never has to raise a stop-the-world
 //! barrier of its own; if `Machine` ever grew a way to leave a round in flight
-//! across a return, [`Machine::stop_the_world`](crate::machine::Machine::stop_the_world)
+//! across a return, [`Machine::stop_the_world`](rsemu_core::machine::Machine::stop_the_world)
 //! is what would go around each of those two calls. `tests/gdb_multicpu.rs`
 //! debugs a two-core machine in that mode rather than leaving this a claim.
 //!
@@ -70,11 +70,11 @@
 //!   the watched bytes change — is polled and does work.
 //! * **A register view on `Device`.** There is no route from a `dyn Device` to a
 //!   concrete CPU, so registers are read and written through the device's
-//!   snapshot chunk with a per-class byte map. See [`arch`].
+//!   snapshot chunk with a per-class byte map. See [`rsemu_core::debug`].
 //! * **A gdbarch for every core.** A target description gives a client the
 //!   register file; upstream GDB additionally insists on knowing the machine,
 //!   and has no 6502. `rsemu debug` says so at startup rather than letting the
-//!   user find out from GDB's error. [`arch`] has the long form.
+//!   user find out from GDB's error. [`rsemu_core::debug`] has the long form.
 //! * **`load` into a ROM.** `qXfer:memory-map:read` claims `flash` for a range
 //!   whose device published an erase geometry — see [`MemKind`] — and the three
 //!   `vFlash` packets program it. A `rom` object publishes none, because there
@@ -98,7 +98,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use crate::machine::Machine;
+use rsemu_core::machine::Machine;
 
 pub use stub::Outcome;
 pub use target::{
@@ -448,11 +448,11 @@ impl GdbServer {
 /// Turn `1234`, `:1234` or `host:1234` into addresses to bind.
 ///
 /// The rule — a bare port or a leading colon binds the loopback interface only
-/// — and the reason for it live in [`crate::host::listen`], so that the two
+/// — and the reason for it live in [`crate::listen`], so that the two
 /// frontends which hand a stranger something dangerous cannot drift apart about
 /// what an address means.
 fn resolve(addr: &str) -> std::io::Result<Vec<SocketAddr>> {
-    crate::host::listen::resolve(addr)
+    crate::listen::resolve(addr)
 }
 
 /// Why [`serve`] returned.
@@ -477,7 +477,7 @@ pub enum ExitReason {
 /// A socket error the session cannot continue past.
 pub fn serve(
     machine: &mut Machine,
-    arches: &[&'static crate::core::debug::Arch],
+    arches: &[&'static rsemu_core::debug::Arch],
     server: &mut GdbServer,
     mut keep_going: impl FnMut(&mut Machine) -> bool,
 ) -> std::io::Result<ExitReason> {

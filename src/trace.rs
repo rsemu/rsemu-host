@@ -1,6 +1,6 @@
 //! Collecting a run's counters into a [`Table`] somebody can read.
 //!
-//! [`crate::core::trace`] is the counter core: channels, a static array, and a
+//! [`rsemu_core::trace`] is the counter core: channels, a static array, and a
 //! two-column rendering. This module is the other half — the part that knows
 //! about a *machine*, walks it when the run ends, and turns what it finds into
 //! rows.
@@ -28,12 +28,12 @@
 //! Through each core family's [`TraceHook`]: `Device` has no `Any` in its
 //! supertrait chain, so there is no route from a `dyn Device` to a concrete
 //! core, and a hook takes its handle at construction instead
-//! ([`core::trace::cpu`](crate::core::trace::cpu) has the whole story). The
+//! ([`core::trace::cpu`](rsemu_core::trace::cpu) has the whole story). The
 //! hooks live with their cores (`cpu::<x>::trace`) and are registered into a
-//! [`Catalog`](crate::machine::Catalog); [`install_hooks`] runs the ones it is
+//! [`Catalog`](rsemu_core::machine::Catalog); [`install_hooks`] runs the ones it is
 //! handed and files them with the build's host objects, and [`collect`] finds
-//! them there. So this module names no core, and [`install`], which installs
-//! every hook this build has, is the umbrella's.
+//! them there. The CLI passes `catalog.hooks().traces()` to install the
+//! hooks for every CPU enabled in the build.
 //!
 //! # What is not here
 //!
@@ -55,13 +55,13 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::error::Result;
-use crate::core::hosts::{Captured, HostObjects};
-use crate::core::trace::cpu::{KIND, TraceHook};
-use crate::core::trace::{Channel, Table};
-use crate::machine::Machine;
+use rsemu_core::error::Result;
+use rsemu_core::hosts::{Captured, HostObjects};
+use rsemu_core::machine::Machine;
+use rsemu_core::trace::cpu::{KIND, TraceHook};
+use rsemu_core::trace::{Channel, Table};
 
-pub use crate::core::trace::cpu::captured;
+pub use rsemu_core::trace::cpu::captured;
 
 /// The name the installed hooks are filed under, beside the cores they
 /// captured. No CPU class is called that.
@@ -81,7 +81,7 @@ pub const HOOKS: &str = "trace.hooks";
 /// interception at all.
 pub fn enable(channels: &[Channel]) {
     for ch in channels {
-        crate::core::trace::enable(*ch);
+        rsemu_core::trace::enable(*ch);
     }
 }
 
@@ -97,20 +97,19 @@ pub fn available() -> bool {
 /// Intercept the processor constructors `hooks` name, so the `cpu` channel
 /// has something to read when the run ends.
 ///
-/// Call it on the [`BuildOptions`](crate::machine::BuildOptions) *before*
-/// [`crate::machine::build`], with a catalog's
-/// [`Hooks::traces`](crate::machine::compose::Hooks::traces) (or this
-/// build's whole set, [`TRACE_HOOKS`], which is what [`install`] does). The
-/// hooks are filed with the options' host objects, which is how [`collect`]
+/// Call it on the [`BuildOptions`](rsemu_core::machine::BuildOptions) *before*
+/// [`rsemu_core::machine::build`], with a catalog's
+/// [`Hooks::traces`](rsemu_core::machine::compose::Hooks::traces).
+/// The hooks are filed with the options' host objects, which is how [`collect`]
 /// finds them. Harmless with no hooks, or on a build with no processor of
 /// theirs: nothing is replaced and [`collect`] finds nothing.
 ///
 /// # Errors
 ///
-/// [`Error::Config`](crate::core::Error::Config) if something else has already
+/// [`Error::Config`](rsemu_core::Error::Config) if something else has already
 /// claimed this build's capture table under one of the hooks' class names.
 pub fn install_hooks(
-    options: &mut crate::machine::BuildOptions,
+    options: &mut rsemu_core::machine::BuildOptions,
     hooks: &[TraceHook],
 ) -> Result<()> {
     if hooks.is_empty() {
@@ -130,7 +129,7 @@ pub fn install_hooks(
 
 /// Everything the run has to say, as a table ready to render.
 ///
-/// `hosts` is the same [`HostObjects`] [`install`] was given; without it the
+/// `hosts` is the same [`HostObjects`] [`install_hooks`] was given; without it the
 /// `cpu` channel has nothing to read and reports nothing, which is what a
 /// caller that never installed should get.
 #[must_use]
@@ -182,7 +181,7 @@ pub fn collect(machine: &Machine, hosts: &HostObjects, channels: &[Channel]) -> 
 /// RTC" is exactly the kind of answer this channel exists to give — unlike a
 /// per-core zero, which cannot be told apart from a core that does not count.
 fn mmio(table: &mut Table) {
-    let (names, dropped) = crate::core::trace::mmio_regions();
+    let (names, dropped) = rsemu_core::trace::mmio_regions();
     if names.is_empty() {
         table.note("mmio", "no MMIO aperture was flattened in this process");
         return;
@@ -190,8 +189,8 @@ fn mmio(table: &mut Table) {
     let (mut reads, mut writes) = (0u64, 0u64);
     for (id, name) in names.iter().enumerate() {
         let Ok(id) = u16::try_from(id) else { break };
-        let r = crate::core::trace::mmio_get(id, false);
-        let w = crate::core::trace::mmio_get(id, true);
+        let r = rsemu_core::trace::mmio_get(id, false);
+        let w = rsemu_core::trace::mmio_get(id, true);
         // A row is two whitespace-separated fields and there is no quoting, so
         // a region whose name has a space in it would break the format for
         // every reader. Nothing in the tree names one that way; this is what
@@ -218,7 +217,7 @@ fn mmio(table: &mut Table) {
 }
 
 /// Per-processor exceptions and interrupts, by vector, out of each core's own
-/// [`Exceptions`](crate::core::trace::Exceptions).
+/// [`Exceptions`](rsemu_core::trace::Exceptions).
 ///
 /// Rows are `exc.<path>.<sync|async>.<vector>`, then per core
 /// `exc.<path>.sync`, `exc.<path>.async` and `exc.<path>.total`, then the same
@@ -228,7 +227,7 @@ fn mmio(table: &mut Table) {
 /// would bury the four lines that matter.
 ///
 /// No handle on a concrete core is needed, unlike `cpu`: the counters are
-/// reached through [`Device::exceptions`](crate::core::device::Device::exceptions),
+/// reached through [`Device::exceptions`](rsemu_core::device::Device::exceptions),
 /// so this channel works without [`install`] and on every core that implements
 /// it.
 fn exceptions(machine: &Machine, table: &mut Table) {

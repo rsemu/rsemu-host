@@ -17,7 +17,7 @@
 //!
 //! Step 3 is the whole determinism argument, and it is no longer this module's
 //! to make: an event collected in step 2 is **posted to the machine's
-//! [`Recorder`](crate::core::record::Recorder)**, which delivers it at the top
+//! [`Recorder`](rsemu_core::record::Recorder)**, which delivers it at the top
 //! of the next scheduling round and stamps it with that round's own instant.
 //! This loop therefore decides *nothing* about when a keystroke lands, which is
 //! the property a private log could not have — a frontend that stamps its own
@@ -29,7 +29,7 @@
 //! `--record-input` is what attaches one.
 //!
 //! Step 5 is the other rule: the wait comes from
-//! [`Scheduler::pace`](crate::core::sched::Scheduler::pace), driven by the one
+//! [`Scheduler::pace`](rsemu_core::sched::Scheduler::pace), driven by the one
 //! [`MonotonicClock`] the machine was
 //! handed. A frontend that timed its own slices would be a second rate
 //! controller disagreeing with the first about what a stall cost.
@@ -55,7 +55,7 @@
 //! (ALSA is an `ioctl`/`mmap` protocol, `libc` is forbidden, and a raw-syscall
 //! backend would be a seventh `unsafe` subsystem against a ceiling of six). The
 //! frames go where the caller puts them; today that is a `.wav`, and the
-//! machinery a card would need — [`Sink`](crate::host::audio::Sink), the
+//! machinery a card would need — [`Sink`](rsemu_core::host::audio::Sink), the
 //! resampler, the queue — is all already here and already fed at the right
 //! rate.
 //!
@@ -68,7 +68,7 @@
 //! offer, and the seam answers it in a stronger form: an instant in the
 //! recording *is* a scheduling-round boundary, because that is the only place
 //! the recorder ever stamps one, and
-//! [`Machine::run_until`](crate::machine::Machine::run_until) declines a round
+//! [`Machine::run_until`](rsemu_core::machine::Machine::run_until) declines a round
 //! it cannot finish rather than splitting it (§11.6). A replay that reaches the
 //! same boundaries — which a deterministic run does, by definition — therefore
 //! stands on *t* whatever the caller's slice was. The slice is a frame rate
@@ -78,14 +78,14 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::clock::GlobalTime;
-use crate::core::record::Channel;
-use crate::core::sched::{Pace, RateControl};
-use crate::host::audio::AudioStream;
-use crate::host::clock::MonotonicClock;
-use crate::host::display::{PixelFormat, Scanout, Surface};
-use crate::host::input::{self, Feed, InputSink};
-use crate::machine::Machine;
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::host::audio::AudioStream;
+use rsemu_core::host::clock::MonotonicClock;
+use rsemu_core::host::display::{PixelFormat, Scanout, Surface};
+use rsemu_core::host::input::{self, Feed, InputSink};
+use rsemu_core::machine::Machine;
+use rsemu_core::record::Channel;
+use rsemu_core::sched::{Pace, RateControl};
 
 use super::VncServer;
 
@@ -146,7 +146,7 @@ impl VncSession {
     /// A session showing `scanout` over `server`.
     ///
     /// The surface is allocated in
-    /// [`BGRA8888`](crate::host::display::PixelFormat::BGRA8888) rather than in
+    /// [`BGRA8888`](rsemu_core::host::display::PixelFormat::BGRA8888) rather than in
     /// the scanout's preferred format, because BGRA8888 is byte for byte what
     /// the default RFB pixel format asks for — so the common frame is a row
     /// copy rather than a repack. The scanout honours the destination's format,
@@ -194,12 +194,12 @@ impl VncSession {
     /// Call it **before the machine is built** when the host-object table is
     /// going to be sealed, and before the first run in any case: a channel
     /// registered late would have missed everything before it, and
-    /// [`Recorder::register`](crate::core::record::Recorder::register) says so.
+    /// [`Recorder::register`](rsemu_core::record::Recorder::register) says so.
     ///
     /// # Errors
     ///
-    /// [`crate::core::Error::Config`] if the recorder is already sealed.
-    pub fn attach(&self, recorder: &crate::core::record::Recorder) -> crate::core::Result<()> {
+    /// [`rsemu_core::Error::Config`] if the recorder is already sealed.
+    pub fn attach(&self, recorder: &rsemu_core::record::Recorder) -> rsemu_core::Result<()> {
         recorder.register(self.channel.clone(), input::sink(&self.feed))
     }
 
@@ -221,7 +221,7 @@ impl VncSession {
     }
 
     /// The audio path, mutably, for a caller handing the frames to a
-    /// [`Sink`](crate::host::audio::Sink) as they arrive.
+    /// [`Sink`](rsemu_core::host::audio::Sink) as they arrive.
     pub fn audio_mut(&mut self) -> Option<&mut AudioStream> {
         self.audio.as_mut()
     }
@@ -242,7 +242,7 @@ impl VncSession {
     /// The screen this session was handed.
     ///
     /// A machine has one display and
-    /// [`Captured::take`](crate::core::hosts::Captured::take) hands it over
+    /// [`Captured::take`](rsemu_core::hosts::Captured::take) hands it over
     /// once, so a session is its sole owner for as long as it lives. A caller
     /// that also wants a still of it — `rsemu run --vnc --screenshot` — has to
     /// ask the session rather than the host table, which by then is empty.
@@ -259,7 +259,7 @@ impl VncSession {
     pub fn install(&self, machine: &mut Machine) {
         let clock = MonotonicClock::new();
         let now_host = {
-            use crate::core::sched::HostClock;
+            use rsemu_core::sched::HostClock;
             clock.monotonic_nanos()
         };
         let now = machine.now();
@@ -284,7 +284,7 @@ impl VncSession {
     /// then there is no seam to go through.
     ///
     /// In a replaying session a client's keystrokes are discarded, which is
-    /// [`Recorder::post`](crate::core::record::Recorder::post)'s own rule: a
+    /// [`Recorder::post`](rsemu_core::record::Recorder::post)'s own rule: a
     /// replay that also took live input would be a different run wearing a
     /// recording's name.
     ///

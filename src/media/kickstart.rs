@@ -4,12 +4,12 @@
 //!
 //! # Why this is a media decode and not a loader device
 //!
-//! [`dfuse`](crate::dev::dfuse) is the other half of this argument, and it goes
+//! [`dfuse`](https://docs.rs/rsemu-dev-storage/latest/rsemu_dev_storage/dfuse/) is the other half of this argument, and it goes
 //! the other way. A DfuSe file is a *list* of pieces, each with an absolute
 //! address written inside the file, which is "a shape no media slot can
-//! express" — [`Media`](crate::core::props::Media) is `{name, bytes}` and no
+//! express" — [`Media`](rsemu_core::props::Media) is `{name, bytes}` and no
 //! address travels with it — so the thing that understands DfuSe has to be a
-//! device that writes into an [`AddressSpace`](crate::core::space::AddressSpace).
+//! device that writes into an [`AddressSpace`](rsemu_core::space::AddressSpace).
 //!
 //! A Kickstart is the opposite. Once the wrapper is off it is one flat image of
 //! 256 KiB or 512 KiB and **the file carries no addresses at all**. Everything
@@ -131,7 +131,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use std::path::{Path, PathBuf};
 
-use crate::core::error::{Error, Result};
+use rsemu_core::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
 // The format

@@ -19,7 +19,7 @@
 //! **Every address in a packet is virtual.** `m`, `M`, `X` and the `Z` packets
 //! name addresses the *guest* uses, so with an MMU on they are not the
 //! addresses the bus wants. [`MachineTarget::translate`] is where that is
-//! answered, through [`Device::debug_translate`](crate::core::device::Device::debug_translate)
+//! answered, through [`Device::debug_translate`](rsemu_core::device::Device::debug_translate)
 //! — which means the page-table walk is the core's, runs with `debug` set, and
 //! sets no accessed or dirty bit on the way. A core with no MMU answers the
 //! identity and pays nothing. Breakpoints need none of this: they are compared
@@ -46,13 +46,13 @@
 use ::core::fmt;
 use ::core::fmt::Write as _;
 
-use crate::core::clock::GlobalTime;
-use crate::core::device::DeviceClass;
-use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
-use crate::core::state::{ChunkReader, MachineShape, StateReader, StateWriter};
-use crate::machine::Machine;
+use rsemu_core::clock::GlobalTime;
+use rsemu_core::device::DeviceClass;
+use rsemu_core::machine::Machine;
+use rsemu_core::space::{AddressSpace, MemAttrs, RequesterId};
+use rsemu_core::state::{ChunkReader, MachineShape, StateReader, StateWriter};
 
-use crate::core::debug::{Arch, RegDesc};
+use rsemu_core::debug::{Arch, RegDesc};
 
 /// Attributes for every access a debugger makes.
 ///
@@ -101,7 +101,7 @@ pub enum TargetError {
         found: u32,
     },
     /// Whatever the machine reported.
-    Machine(crate::core::Error),
+    Machine(rsemu_core::Error),
 }
 
 impl TargetError {
@@ -147,8 +147,8 @@ impl fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-impl From<crate::core::Error> for TargetError {
-    fn from(e: crate::core::Error) -> TargetError {
+impl From<rsemu_core::Error> for TargetError {
+    fn from(e: rsemu_core::Error) -> TargetError {
         TargetError::Machine(e)
     }
 }
@@ -227,7 +227,7 @@ pub struct WatchSupport {
 ///
 /// What makes a range flash here is not that a device is called one. It is that
 /// the device answering writes there published a
-/// [`FlashLayout`](crate::core::space::FlashLayout) — a device's promise that a
+/// [`FlashLayout`](rsemu_core::space::FlashLayout) — a device's promise that a
 /// *debug* write reaches its array, and a description of the blocks an erase
 /// works in. `core::space` still refuses a write to a read-only mapping,
 /// including a debug one, so a plain `rom` object is `rom` here and `load` into
@@ -390,7 +390,7 @@ pub trait DebugTarget {
     /// **`addr` is virtual.** Every address GDB sends in an `m`, `M`, `X` or
     /// `Z` packet is one the guest would use — that is what "as this CPU sees
     /// it" has always meant — so an implementation with an MMU must translate
-    /// it, with [`Device::debug_translate`](crate::core::device::Device::debug_translate)
+    /// it, with [`Device::debug_translate`](rsemu_core::device::Device::debug_translate)
     /// or its own equivalent. On a machine with no MMU, or with the MMU off,
     /// that translation is the identity and nothing changes.
     fn read_memory(&self, cpu: usize, addr: u64, dst: &mut [u8]) -> TargetResult<()>;
@@ -586,7 +586,7 @@ struct Cpu {
     path: String,
     class: &'static DeviceClass,
     arch: &'static Arch,
-    domain: crate::core::clock::DomainId,
+    domain: rsemu_core::clock::DomainId,
     requester: RequesterId,
     space: Option<usize>,
 }
@@ -649,13 +649,12 @@ pub struct MachineTarget<'a> {
 impl<'a> MachineTarget<'a> {
     /// Wrap a machine, discovering its CPUs among the register maps `arches`.
     ///
-    /// `arches` is the set of maps to serve: a catalog's
-    /// ([`Hooks::gdb_arches`](crate::machine::compose::Hooks::gdb_arches)), or
-    /// the whole build's ([`super::arch::all`]). The stub names no core of its
-    /// own; each core carries its map (`cpu::<x>::gdb`).
+    /// Pass the register maps from the catalog that built the machine
+    /// ([`Hooks::gdb_arches`](rsemu_core::machine::compose::Hooks::gdb_arches)).
+    /// Each CPU family registers its own maps.
     ///
     /// A device is a CPU here when `arches` has a register map for its class
-    /// ([`core::debug::for_cpu`](crate::core::debug::for_cpu)) and the machine
+    /// ([`core::debug::for_cpu`](rsemu_core::debug::for_cpu)) and the machine
     /// gave it a clock domain. A core with no domain cannot be stepped, and
     /// presenting a thread that cannot be stepped is worse than not presenting
     /// it.
@@ -663,7 +662,7 @@ impl<'a> MachineTarget<'a> {
     /// The map is chosen per *instance*, not per class: `cpu.x86` is an 8088 on
     /// one board and an x86-64 part on another, and the width of the address
     /// space the board gave it is what says which.
-    /// [`core::debug::for_cpu`](crate::core::debug::for_cpu) has the reasoning.
+    /// [`core::debug::for_cpu`](rsemu_core::debug::for_cpu) has the reasoning.
     #[must_use]
     pub fn new(machine: &'a mut Machine, arches: &[&'static Arch]) -> MachineTarget<'a> {
         let mut cpus = Vec::new();
@@ -672,7 +671,7 @@ impl<'a> MachineTarget<'a> {
                 .space_index()
                 .and_then(|i| machine.spaces().get(i))
                 .map(|entry| entry.space().bits());
-            let Some(arch) = crate::core::debug::for_cpu(arches, entry.class().name, bits) else {
+            let Some(arch) = rsemu_core::debug::for_cpu(arches, entry.class().name, bits) else {
                 continue;
             };
             let Some(domain) = entry.domain() else {
@@ -772,12 +771,12 @@ impl<'a> MachineTarget<'a> {
     /// The whole of the debugger's answer to paging: a `m` packet names an
     /// address the *guest* would use, and with the MMU on that is not the
     /// address the bus wants. A core with no MMU — or one whose MMU is off —
-    /// answers [`DebugTranslation::Identity`](crate::core::device::DebugTranslation::Identity)
+    /// answers [`DebugTranslation::Identity`](rsemu_core::device::DebugTranslation::Identity)
     /// and this is free.
     ///
     /// The walk itself is the core's, runs with [`MemAttrs::debug`] set, and
     /// sets no accessed or dirty bit; see
-    /// [`Device::debug_translate`](crate::core::device::Device::debug_translate).
+    /// [`Device::debug_translate`](rsemu_core::device::Device::debug_translate).
     ///
     /// # Errors
     ///
@@ -973,14 +972,14 @@ impl<'a> MachineTarget<'a> {
     /// apart.
     ///
     /// A span exists when the leaf a *write* to the range lands on is a device
-    /// that published a [`FlashLayout`](crate::core::space::FlashLayout),
+    /// that published a [`FlashLayout`](rsemu_core::space::FlashLayout),
     /// which is that device's promise that a
     /// debug write reaches its array (`core::space` itself still refuses a
     /// write to a read-only mapping, debug or not). Repeating windows are
     /// skipped: a mirror puts one sector at several addresses, and erasing it
     /// once per image is not what anyone means.
     fn flash_spans(&self, cpu: usize) -> TargetResult<Vec<FlashSpan>> {
-        use crate::core::space::{FlatTarget, Perms};
+        use rsemu_core::space::{FlatTarget, Perms};
 
         let entry = self.cpu(cpu)?;
         let space = self.space(entry)?;
@@ -1227,12 +1226,12 @@ impl<'a> MachineTarget<'a> {
 ///
 /// `Perms` is a bitfield newtype and its `Debug` is the number, which is not
 /// what anybody wants in a map dump.
-fn perms_text(perms: crate::core::space::Perms) -> String {
+fn perms_text(perms: rsemu_core::space::Perms) -> String {
     let bit = |set: bool, c: char| if set { c } else { '-' };
     [
-        bit(perms.contains(crate::core::space::Perms::READ), 'r'),
-        bit(perms.contains(crate::core::space::Perms::WRITE), 'w'),
-        bit(perms.contains(crate::core::space::Perms::EXEC), 'x'),
+        bit(perms.contains(rsemu_core::space::Perms::READ), 'r'),
+        bit(perms.contains(rsemu_core::space::Perms::WRITE), 'w'),
+        bit(perms.contains(rsemu_core::space::Perms::EXEC), 'x'),
     ]
     .into_iter()
     .collect()
@@ -1674,12 +1673,12 @@ impl DebugTarget for MachineTarget<'_> {
     /// write here — answered from where a *write* to that range would land:
     /// its own leaf, or the separate one an incompletely decoded board sends
     /// writes to. A range whose write side is a
-    /// [`FlatTarget::Rom`](crate::core::space::FlatTarget::Rom) is `rom` however
+    /// [`FlatTarget::Rom`](rsemu_core::space::FlatTarget::Rom) is `rom` however
     /// the mapping is permitted, because a ROM store answers a write by
     /// ignoring it or faulting either way.
     ///
     /// A range whose write side is a device that published a
-    /// [`FlashLayout`](crate::core::space::FlashLayout) is `flash`, split into
+    /// [`FlashLayout`](rsemu_core::space::FlashLayout) is `flash`, split into
     /// one region per run of equal-sized erase blocks — which is where the
     /// blocksize GDB aligns its erases to comes from. The device publishing
     /// that layout is also what says a debug write reaches the array, so
@@ -1690,7 +1689,7 @@ impl DebugTarget for MachineTarget<'_> {
     /// every mapping boundary and GDB has no use for the seams; a board with
     /// sixteen consecutive peripheral pages is one `<memory>` element here.
     fn memory_map(&self, cpu: usize) -> TargetResult<Vec<MemRegion>> {
-        use crate::core::space::{FlatTarget, Perms};
+        use rsemu_core::space::{FlatTarget, Perms};
 
         let entry = self.cpu(cpu)?;
         let space = self.space(entry)?;

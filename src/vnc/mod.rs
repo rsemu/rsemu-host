@@ -15,7 +15,7 @@
 //! | --- | --- |
 //! | [`proto`] | the RFB messages, byte for byte, with their RFC sections |
 //! | [`frame`] | a [`Surface`] as a FramebufferUpdate, with damage |
-//! | [`session`] | a [`Machine`](crate::machine::Machine) driven behind one |
+//! | [`session`] | a [`Machine`](rsemu_core::machine::Machine) driven behind one |
 //! | this module | the listener, the connections, and [`VncServer::poll`] |
 //!
 //! The split is the gdbstub's, for the gdbstub's reason: [`proto`] owns no
@@ -38,7 +38,7 @@
 //! time, and a guest may not observe it. So [`VncServer::poll`] does not deliver
 //! anything: it *collects*, and hands the caller a batch of [`InputEvent`]s.
 //! [`session`] posts that batch to the machine's
-//! [`Recorder`](crate::core::record::Recorder), which delivers it at the top of
+//! [`Recorder`](rsemu_core::record::Recorder), which delivers it at the top of
 //! the next scheduling round and logs it against that round's instant.
 //! `tests/vnc_input.rs` asserts that a recorded session replays to an identical
 //! state hash, and — the assertion that makes the first one mean anything —
@@ -47,18 +47,18 @@
 //! # The five things this module asked the general seam for
 //!
 //! This module used to keep its own `(instant, event)` log, and listed what
-//! [`core::record`](crate::core::record) had to offer before it could be
+//! [`core::record`](rsemu_core::record) had to offer before it could be
 //! deleted. It is deleted; here is what answered each point, because two of the
 //! answers are *different* from what was asked for and the difference matters:
 //!
-//! 1. **A named stream.** [`Channel`](crate::core::record::Channel) —
-//!    `input:vnc`, from [`input::channel`](crate::host::input::channel) — with
-//!    an opaque byte payload. [`InputEvent::encode`](crate::host::input::InputEvent::encode)
+//! 1. **A named stream.** [`Channel`](rsemu_core::record::Channel) —
+//!    `input:vnc`, from [`input::channel`](rsemu_core::host::input::channel) — with
+//!    an opaque byte payload. [`InputEvent::encode`](rsemu_core::host::input::InputEvent::encode)
 //!    is still the twelve bytes it always was; the seam never looks inside.
 //! 2. **A virtual timestamp supplied by the machine.** Stronger than asked:
-//!    [`Recorder::post`](crate::core::record::Recorder::post) takes *no* time
+//!    [`Recorder::post`](rsemu_core::record::Recorder::post) takes *no* time
 //!    at all, and the instant is stamped by
-//!    [`Recorder::deliver`](crate::core::record::Recorder::deliver) at a round
+//!    [`Recorder::deliver`](rsemu_core::record::Recorder::deliver) at a round
 //!    boundary. A frontend cannot record an instant the machine was never at
 //!    because it cannot record an instant.
 //! 3. **Delivery at the same instant, before the slice that follows.** This is
@@ -66,7 +66,7 @@
 //!    answers it structurally rather than by stopping the run: the instants in
 //!    a recording *are* round boundaries, because that is the only place one is
 //!    ever stamped, and
-//!    [`Machine::run_until`](crate::machine::Machine::run_until) declines a
+//!    [`Machine::run_until`](rsemu_core::machine::Machine::run_until) declines a
 //!    round it cannot finish rather than splitting it (§11.6). A deterministic
 //!    replay therefore stands on every boundary the recording names, whatever
 //!    slice the frontend asks for — so no `run_until` that stops at the next
@@ -78,9 +78,9 @@
 //!    argued equal.
 //! 5. **The cursor in the snapshot.** Not in the snapshot, and it must not be:
 //!    the cursor is *derived* state (`CLAUDE.md`), and
-//!    [`Machine::load`](crate::machine::Machine::load) recomputes it by seeking
+//!    [`Machine::load`](rsemu_core::machine::Machine::load) recomputes it by seeking
 //!    the log to the restored instant — a binary search in
-//!    [`Recorder::rewind_to`](crate::core::record::Recorder::rewind_to). That
+//!    [`Recorder::rewind_to`](rsemu_core::record::Recorder::rewind_to). That
 //!    is why a rewind does not replay the run's keystrokes twice, and it works
 //!    for a debugger restoring a snapshot with no timeline in sight.
 //!
@@ -111,9 +111,9 @@ pub use session::VncSession;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 
-use crate::host::display::Surface;
-use crate::host::input::{InputEvent, Keysym};
-use crate::host::listen;
+use crate::listen;
+use rsemu_core::host::display::Surface;
+use rsemu_core::host::input::{InputEvent, Keysym};
 
 use frame::FrameEncoder;
 use proto::{ClientMessage, Parsed, PixelFormat, Version};

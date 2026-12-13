@@ -11,29 +11,6 @@ extern crate alloc;
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use rsemu_core as core;
-#[allow(unused_imports)]
-use rsemu_core::machine;
-#[allow(unused_imports)]
-pub(crate) mod dev {
-    pub(crate) use rsemu_core::dev::*;
-    pub(crate) use rsemu_core::dt::fdt;
-    #[cfg(test)]
-    pub(crate) use rsemu_dev_apple as apple;
-    #[cfg(test)]
-    pub(crate) use rsemu_dev_apple::*;
-    #[cfg(test)]
-    pub(crate) use rsemu_dev_pc as pc;
-    #[cfg(test)]
-    pub(crate) use rsemu_dev_pc::*;
-}
-
 #[cfg(feature = "gdb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gdb")))]
 pub mod gdb;
@@ -81,29 +58,4 @@ pub mod display {
     #[cfg(feature = "display-png")]
     #[cfg_attr(docsrs, doc(cfg(feature = "display-png")))]
     pub mod png;
-}
-
-/// The host seams from `rsemu-core`, beside the frontends that implement them,
-/// under the paths the frontends' code names.
-#[allow(unused_imports)]
-pub(crate) mod host {
-    pub(crate) use crate::display;
-    #[cfg(feature = "gdb")]
-    pub(crate) use crate::gdb;
-    #[cfg(feature = "std")]
-    pub(crate) use crate::listen;
-    #[cfg(feature = "std")]
-    pub(crate) use crate::media;
-    #[cfg(feature = "monitor")]
-    pub(crate) use crate::monitor;
-    #[cfg(feature = "std")]
-    pub(crate) use crate::nvram;
-    #[cfg(feature = "std")]
-    pub(crate) use crate::terminal;
-    pub(crate) use crate::trace;
-    #[cfg(feature = "vnc")]
-    pub(crate) use crate::vnc;
-    #[cfg(feature = "window")]
-    pub(crate) use crate::window;
-    pub(crate) use rsemu_core::host::*;
 }

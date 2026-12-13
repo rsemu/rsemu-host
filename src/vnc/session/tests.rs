@@ -1,6 +1,6 @@
 use super::*;
-use crate::host::display::SurfaceInfo;
-use crate::host::input::{InputEvent, Keysym};
+use rsemu_core::host::display::SurfaceInfo;
+use rsemu_core::host::input::{InputEvent, Keysym};
 use std::sync::Mutex;
 
 /// A scanout with nothing behind it, so the loop can be tested without a
@@ -33,12 +33,12 @@ impl InputSink for Seen {
 
 fn a_machine() -> Machine {
     // RAM is a builtin: an empty catalog has every class this board names.
-    let catalog = crate::machine::Catalog::new();
+    let catalog = rsemu_core::machine::Catalog::new();
     let registry = catalog.registry();
-    let options = crate::machine::BuildOptions::new()
+    let options = rsemu_core::machine::BuildOptions::new()
         .with_classes(catalog.classes().clone())
         .with_bindings(catalog.bindings().clone());
-    crate::machine::build(
+    rsemu_core::machine::build(
         "vnc-session.machine",
         r#"
             machine "vnc-session" {
@@ -56,13 +56,13 @@ fn a_machine() -> Machine {
 
 #[test]
 fn a_replay_delivers_at_the_instant_it_was_recorded_at() {
-    use crate::core::record::{InputEvent as Record, InputLog, Recorder};
+    use rsemu_core::record::{InputEvent as Record, InputLog, Recorder};
 
     // A recording made elsewhere, with one event on the session's channel
     // at an instant this machine's rounds land on.
     let at = GlobalTime::from_nanos(5_000_000);
     let mut log = InputLog::new();
-    let channel = crate::host::input::channel(crate::host::input::DEFAULT_STREAM);
+    let channel = rsemu_core::host::input::channel(rsemu_core::host::input::DEFAULT_STREAM);
     log.push(Record {
         at,
         channel: channel.clone(),
@@ -116,7 +116,7 @@ fn a_session_with_no_recorder_delivers_straight_to_its_sinks() {
     assert_eq!(session.channel().to_string(), "input:vnc");
     assert_eq!(session.feed().len(), 1);
     // And the feed is what a recorded payload lands in.
-    crate::core::record::InputSink::deliver(
+    rsemu_core::record::InputSink::deliver(
         &**session.feed(),
         &InputEvent::Key {
             keysym: Keysym::RETURN,
@@ -139,9 +139,14 @@ fn a_stream_can_be_named() {
 #[derive(Debug, Default)]
 struct Ticker(std::sync::atomic::AtomicU64);
 
-impl crate::host::audio::AudioSource for Ticker {
-    fn info(&self) -> crate::host::audio::StreamInfo {
-        crate::host::audio::StreamInfo::new(48_000, 1, 1, crate::host::audio::SampleFormat::S16)
+impl rsemu_core::host::audio::AudioSource for Ticker {
+    fn info(&self) -> rsemu_core::host::audio::StreamInfo {
+        rsemu_core::host::audio::StreamInfo::new(
+            48_000,
+            1,
+            1,
+            rsemu_core::host::audio::SampleFormat::S16,
+        )
     }
     fn drain(&self, out: &mut Vec<i16>) -> u64 {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -156,7 +161,7 @@ fn a_session_drains_the_sound_every_slice() {
     let stream = AudioStream::new(
         Box::new(Ticker::default()),
         48_000,
-        crate::host::audio::SampleFormat::S16,
+        rsemu_core::host::audio::SampleFormat::S16,
     );
     let mut session = VncSession::new(server, Box::new(Blank)).with_audio(stream);
     let mut machine = a_machine();

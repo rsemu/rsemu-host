@@ -9,8 +9,8 @@
 #[cfg(feature = "machine-apple1")]
 use super::collect;
 #[cfg(feature = "machine-apple1")]
-use crate::core::trace::Channel;
-use crate::core::trace::cpu::kebab;
+use rsemu_core::trace::Channel;
+use rsemu_core::trace::cpu::kebab;
 
 #[test]
 fn availability_is_the_feature_and_nothing_else() {
@@ -29,16 +29,19 @@ fn an_engine_name_comes_out_the_way_a_machine_file_spells_it() {
 /// they need rather than the CLI's whole catalog (`docs/split/design.md`
 /// §2.5).
 #[cfg(feature = "machine-apple1")]
-fn apple() -> crate::machine::Catalog {
-    let mut catalog = crate::machine::Catalog::new();
-    crate::dev::apple::register(&mut catalog).expect("the Apple family composes");
+fn apple() -> rsemu_core::machine::Catalog {
+    let mut catalog = rsemu_core::machine::Catalog::new();
+    rsemu_dev_apple::register(&mut catalog).expect("the Apple family composes");
     catalog
 }
 
 /// A machine with a clock in it, built without touching the catalog's own
 /// bindings, so this test needs no CPU feature.
 #[cfg(feature = "machine-apple1")]
-fn apple1() -> (crate::machine::Machine, crate::machine::BuildOptions) {
+fn apple1() -> (
+    rsemu_core::machine::Machine,
+    rsemu_core::machine::BuildOptions,
+) {
     let catalog = apple();
     let entry = catalog
         .machine("apple1")
@@ -47,9 +50,10 @@ fn apple1() -> (crate::machine::Machine, crate::machine::BuildOptions) {
     options
         .realize
         .media
-        .insert("rom", &crate::dev::apple1::RSMON[..]);
-    let machine = crate::machine::build(entry.name, entry.source, catalog.registry(), &options)
-        .expect("the shipped apple1 builds");
+        .insert("rom", &rsemu_dev_apple::apple1::RSMON[..]);
+    let machine =
+        rsemu_core::machine::build(entry.name, entry.source, catalog.registry(), &options)
+            .expect("the shipped apple1 builds");
     (machine, options)
 }
 
@@ -74,7 +78,7 @@ fn the_clock_channel_reports_what_the_forest_reports() {
     let mut machine = apple1().0;
     let options = apple().build_options();
     machine
-        .run_for(crate::core::clock::GlobalTime::from_nanos(1_000_000))
+        .run_for(rsemu_core::clock::GlobalTime::from_nanos(1_000_000))
         .expect("a millisecond of apple1");
     let table = collect(&machine, &options.realize.hosts, &[Channel::CLOCK]);
     let mut checked = 0;

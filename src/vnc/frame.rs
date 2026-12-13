@@ -32,7 +32,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::host::display::{PixelFormat as SurfaceFormat, Surface};
+use rsemu_core::host::display::{PixelFormat as SurfaceFormat, Surface};
 
 use super::proto::{PixelFormat, encoding, rect_header, update_header};
 

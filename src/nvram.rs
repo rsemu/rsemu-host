@@ -1,4 +1,4 @@
-//! Battery saves on the host's disk: [`core::nvram`](crate::core::nvram), kept
+//! Battery saves on the host's disk: [`core::nvram`](rsemu_core::nvram), kept
 //! in files between runs.
 //!
 //! The core publishes every battery-backed RAM a machine has through
@@ -43,8 +43,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::core::nvram::BatteryRam;
-use crate::machine::Machine;
+use rsemu_core::machine::Machine;
+use rsemu_core::nvram::BatteryRam;
 
 /// How often [`Keeper::tick`] compares the RAM against the file.
 ///
