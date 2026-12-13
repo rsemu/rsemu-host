@@ -9,5 +9,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write
     uses: rsemu/.github/.github/workflows/release-plz.yml@master
-    secrets: inherit
+    secrets:
+      RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
