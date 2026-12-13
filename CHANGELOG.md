@@ -10,6 +10,14 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.4](https://github.com/rsemu/rsemu-host/compare/v0.2.3...v0.2.4) - 2026-12-13
+
+### Other
+
+- publish releases using crates.io trusted publishing
+- import host interfaces from the core crate
+- align contributor guidance with the split repositories
+- demonstrate in-memory PNG capture
 ## [0.2.3](https://github.com/rsemu/rsemu-host/compare/v0.2.2...v0.2.3) - 2026-12-13
 
 ### Added
