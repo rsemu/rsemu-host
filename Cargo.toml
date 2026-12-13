@@ -51,7 +51,7 @@ rsemu-cpu-arm = { version = "0.4", features = ["cpu-arm-v7m"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
 rsemu-dev-platform = { version = "0.2", features = ["machine-riscv-virt", "cpu-riscv-lift", "jit"] }
-rsemu-dev-stm32 = { version = "0.2", features = ["dev-stm32-flash"] }
+rsemu-dev-stm32 = { version = "0.3.0", features = ["dev-stm32-flash"] }
 rsemu-dev-usb = { version = "0.2", features = ["dev-usb-hid"] }
 
 [features]
