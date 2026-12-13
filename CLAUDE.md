@@ -9,17 +9,20 @@ code here; where this file and that one disagree, that one wins.
 
 What differs in a split crate:
 
-- There is no Cargo workspace. Sibling rsemu crates are crates.io
-  dependencies (`version = "0.1"`). To work against local checkouts, use
-  rsemu-dev's `gen-patch.py`, which writes a `[patch.crates-io]` into a
-  `.cargo/config.toml` above the checkouts; never commit a `[patch]` or a
-  `path =` dependency here.
+- Each repository has its own Cargo manifest and release history. Use the
+  version requirements in `Cargo.toml` when depending on sibling crates.
+  For local development run `./clone-all.sh` in
+  [rsemu-dev](https://github.com/rsemu/rsemu-dev), then run Cargo from
+  `crates/rsemu-host/`. Keep local overrides in `crates/.cargo/config.toml`.
+  Keep `[patch]` and local path dependencies out of crate commits.
+  CI resolves the published packages from crates.io.
 - The dependency policy reads: the baseline build
   (`--no-default-features --features std`) reaches only `rsemu-*` crates, and
   every direct dependency is an `rsemu-*` crate or on CLAUDE.md's permitted
   list.
-- The crate root (`src/lib.rs`) starts with path-preserving imports, so the
-  code still says `crate::core::…`, `crate::dev::…`. They are transitional.
+- Import sibling APIs directly. Existing internal paths such as
+  `crate::core` can refer to private aliases in `src/lib.rs`. Library
+  code must stay independent of the `rsemu` frontend.
 - Feature names are rsemu's. A feature of another rsemu crate that the code
   here names is declared here too and forwarded to that crate.
 - A change that spans crates lands bottom-up: the dependency first, released,
