@@ -1283,6 +1283,50 @@ impl<'a> MachineTarget<'a> {
         Self::field(&chunk, counter.offset, counter.bytes).map(Some)
     }
 
+    /// Where a free-running slice ends: the first point of the scheduler's
+    /// quantum grid at least [`FREE_SLICE`] on.
+    ///
+    /// **On the grid, because of what the next packet may be.** A round the
+    /// deadline falls inside is not started by [`Machine::run_until`]:
+    /// virtual time moves to the deadline with nothing executed, and the
+    /// processors make the difference up when they are next run
+    /// ([`Scheduler::run_quantum_until`](rsemu_core::sched::Scheduler::run_quantum_until)).
+    /// A deadline that is merely `now + FREE_SLICE` is off the grid by
+    /// however far the session has been stepped or walked a tick at a time,
+    /// so a client that stepped, continued and interrupted would have every
+    /// processor that far behind — and its next `s`, which is one tick, would
+    /// run all of it: many instructions for one step, and a watchpoint
+    /// reported some instructions after its stop. Rounds end on whole
+    /// multiples of
+    /// [`SchedulerConfig::quantum`](rsemu_core::sched::SchedulerConfig::quantum)
+    /// counted from the origin, so a deadline that is one leaves nothing
+    /// deferred, and the machine a client stops is standing where its clock
+    /// says.
+    fn free_deadline(&self) -> GlobalTime {
+        let want = self.machine.now().saturating_add(FREE_SLICE);
+        let quantum = self.machine.scheduler().config().quantum;
+        // A quantum that is a whole number of nanoseconds has its grid
+        // counted in nanoseconds, which is not quite the same grid: the
+        // scheduler's own rule, repeated.
+        let floor = quantum.as_nanos();
+        if let Some(nanos) = [floor, floor.saturating_add(1)]
+            .into_iter()
+            .find(|n| *n != 0 && GlobalTime::from_nanos(*n) == quantum)
+        {
+            let cell = want.as_nanos() / nanos;
+            return (0..3)
+                .map(|ahead| {
+                    GlobalTime::from_nanos(cell.saturating_add(ahead).saturating_mul(nanos))
+                })
+                .find(|at| *at >= want)
+                .unwrap_or(want);
+        }
+        match quantum.raw() {
+            0 => want,
+            raw => GlobalTime::from_raw(want.raw().div_ceil(raw).saturating_mul(raw)),
+        }
+    }
+
     /// Advance virtual time by one tick of the finest CPU clock domain.
     ///
     /// The finest, so that on a machine with a fast and a slow core neither is
@@ -2365,7 +2409,7 @@ impl DebugTarget for MachineTarget<'_> {
         // Nothing armed: run flat out. This is the case that matters for
         // "attach, look around, continue".
         if self.breakpoints.is_empty() && self.watchpoints.is_empty() {
-            let deadline = self.machine.now().saturating_add(FREE_SLICE);
+            let deadline = self.free_deadline();
             if self.observed.is_empty() {
                 self.machine.run_until(deadline)?;
                 return Ok(None);
