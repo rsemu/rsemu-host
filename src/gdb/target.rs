@@ -744,6 +744,9 @@ struct Cpu {
     /// The bits of an address this processor compares a watchpoint on: all
     /// of them, or all but the top byte ([`TAG_MASK`]) on AArch64.
     compared: u64,
+    /// Whether this is an M-profile Arm core, whose bus matrix may decode
+    /// the bit-band alias windows ([`BIT_BANDS`]).
+    m_profile: bool,
     /// What this processor's access observer has seen and not yet been
     /// asked about.
     tap: Arc<AccessTap>,
@@ -853,6 +856,63 @@ impl Observed {
 /// canonical, the access faults, and a faulting access is never reported.
 const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 
+/// The two bit-band regions of an M-profile address map and the alias window
+/// of each: `(region, alias)`. A megabyte of SRAM at `0x20000000` and one of
+/// peripherals at `0x40000000`, each bit of which is also a word of its own
+/// thirty-two megabytes higher (ARMv7-M ARM, DDI 0403E.b, B3.1 "The system
+/// address map"; the Cortex-M3 and Cortex-M4 TRMs, "Bit-banding"):
+/// bit `n` of the byte at `region + b` is the word at
+/// `alias + b * 32 + n * 4`.
+///
+/// # What the stub does about them
+///
+/// A core that bit-bands reports the access at the **alias** address, as its
+/// own comparators would see it — which is not the address a client watching
+/// the variable gave. `watch flags` on firmware that sets its flags through
+/// the alias would never be hit. So on an M-profile core a watchpoint whose
+/// range lies in a bit-band region is armed on the alias words of its bytes
+/// as well, and an access to one of those is reported at the address of the
+/// *byte holding the bit* — byte-exact, though the core's read-modify-write
+/// is of the whole word, because the other three bytes are written back
+/// unchanged and a watchpoint on one of them has nothing to show. The kind
+/// is the alias access's: a store to the alias is a write and not a read,
+/// although the core reads the word to make it.
+///
+/// Not the other way about: a watchpoint set on an alias address is hit by
+/// an access to that alias and not by one to the word behind it.
+///
+/// Whether a part *has* the windows is the core's to know (a Cortex-M3 or
+/// -M4 does; a Cortex-M7, every ARMv6-M and every Armv8-M part does not, and
+/// an Armv8-M SoC may have peripherals at `0x42000000`), and there is no
+/// route from here to ask it. What stands in for the answer is the bus: the
+/// alias is decoded by the core before the bus is reached, so a board gives
+/// a bit-banding part nothing there, and an access to an address with
+/// nothing mapped, on a part without the windows, faults and is not
+/// reported. **A watched byte's alias words are taken for aliases exactly
+/// when nothing is mapped over them** (`MachineTarget::alias_spans`), which
+/// is wrong in one corner: a part without the windows on a bus that answers
+/// an unmapped access rather than faulting it.
+const BIT_BANDS: [(u64, u64); 2] = [(0x2000_0000, 0x2200_0000), (0x4000_0000, 0x4200_0000)];
+/// The length of a bit-band region; its alias window is thirty-two times it.
+const BIT_BAND_LEN: u64 = 0x10_0000;
+/// The target-description feature that says a register map is an M-profile
+/// core's (GDB manual, "ARM Features").
+const M_PROFILE_FEATURE: &str = "org.gnu.gdb.arm.m-profile";
+
+/// The byte a bit-band alias address names a bit of, if `address` is in an
+/// alias window.
+const fn bit_band_byte(address: u64) -> Option<u64> {
+    let mut i = 0;
+    while i < BIT_BANDS.len() {
+        let (region, alias) = BIT_BANDS[i];
+        if address >= alias && address - alias < BIT_BAND_LEN * 32 {
+            return Some(region + (address - alias) / 32);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// How many accesses a tap keeps between two looks at it.
 ///
 /// A core stops at the end of the instruction that made the first, so more
@@ -950,7 +1010,10 @@ struct Breakpoint {
 /// stops on a store to the range whether or not it changes a byte, `Z3` on a
 /// load from it, `Z4` on either. The core stops when the instruction that
 /// made the access is complete, so no other instruction has run, and a
-/// machine with one CPU runs at full speed until then.
+/// machine with one CPU runs at full speed until then. On an M-profile Arm
+/// core a watchpoint in a bit-band region is hit through the alias of its
+/// bytes as well (the two bit-band regions and their alias windows, in this
+/// file's constants, say how and how far that can be trusted).
 ///
 /// On every other processor `Z2` is honoured the way a breakpoint is: the
 /// watched bytes are read (with [`MemAttrs::debug`] set, so the read itself
@@ -1049,6 +1112,7 @@ impl<'a> MachineTarget<'a> {
                 } else {
                     u64::MAX
                 },
+                m_profile: arch.features.iter().any(|f| f.name == M_PROFILE_FEATURE),
                 tap: Arc::new(AccessTap::default()),
             });
         }
@@ -1556,6 +1620,59 @@ impl<'a> MachineTarget<'a> {
         a.kind == b.kind && a.addr == b.addr && a.len == b.len && self.shares_space(a.cpu, b.cpu)
     }
 
+    /// The bit-band alias words of `watch`'s bytes as `cpu` reaches them:
+    /// up to one inclusive range per bit-band region, and none on a core
+    /// that is not M-profile or where the board maps something there. See
+    /// [`BIT_BANDS`] for why the bus is what is asked.
+    fn alias_spans(&self, cpu: usize, watch: &Observed) -> [Option<(u64, u64)>; 2] {
+        let mut spans = [None; 2];
+        let Some(entry) = self.cpus.get(cpu).filter(|entry| entry.m_profile) else {
+            return spans;
+        };
+        for (slot, (region, alias)) in spans.iter_mut().zip(BIT_BANDS) {
+            let first = watch.addr.max(region);
+            let last = watch.last().min(region + BIT_BAND_LEN - 1);
+            if first > last {
+                continue;
+            }
+            let span = (
+                alias + (first - region) * 32,
+                alias + (last - region) * 32 + 31,
+            );
+            // A view that cannot be had without waiting is answered as a
+            // board with something there: no alias is the answer that
+            // cannot report an access nobody made to the watched bytes.
+            let free = self
+                .space(entry)
+                .ok()
+                .and_then(|space| space.try_view())
+                .is_some_and(|view| {
+                    view.flat_view().entries().iter().all(|flat| {
+                        flat.is_empty()
+                            || flat.start() > span.1
+                            || flat.start().saturating_add(flat.len() - 1) < span.0
+                    })
+                });
+            if free {
+                *slot = Some(span);
+            }
+        }
+        spans
+    }
+
+    /// Whether an access by `cpu` at `address` is to a bit-band alias of a
+    /// byte `watch` covers, and if so that byte's address.
+    fn aliased(&self, cpu: usize, watch: &Observed, address: u64) -> Option<u64> {
+        let byte = bit_band_byte(address)?;
+        ((watch.addr..=watch.last()).contains(&byte)
+            && self
+                .alias_spans(cpu, watch)
+                .iter()
+                .flatten()
+                .any(|span| (span.0..=span.1).contains(&address)))
+        .then_some(byte)
+    }
+
     /// Give every CPU the watch its observed watchpoints add up to.
     ///
     /// Called only when the list changed: attaching throws a translating
@@ -1580,6 +1697,9 @@ impl<'a> MachineTarget<'a> {
                         let tag = tag << TAG_MASK.trailing_ones();
                         set.watch(watch.kind.accesses(), first | tag..=last | tag);
                     }
+                }
+                for (first, last) in self.alias_spans(index, watch).into_iter().flatten() {
+                    set.watch(watch.kind.accesses(), first..=last);
                 }
             }
             let tap = Arc::clone(&self.cpus[index].tap);
@@ -1615,11 +1735,16 @@ impl<'a> MachineTarget<'a> {
                 let wanted = AccessKinds::of(access.kind());
                 let width = u64::from(access.width().max(1));
                 // The watchpoint set first is the one an access that
-                // touches several is named for.
-                let Some(watch) = self.observed.iter().copied().find(|w| {
-                    self.shares_space(w.cpu, cpu)
-                        && w.kind.accesses().contains(wanted)
-                        && w.touched_by(access.address(), width, compared)
+                // touches several is named for. An access to a bit-band
+                // alias of a watched byte is an access to that byte.
+                let Some((watch, addr)) = self.observed.iter().copied().find_map(|w| {
+                    if !self.shares_space(w.cpu, cpu) || !w.kind.accesses().contains(wanted) {
+                        return None;
+                    }
+                    if w.touched_by(access.address(), width, compared) {
+                        return Some((w, w.reported(access.address(), compared)));
+                    }
+                    Some((w, self.aliased(cpu, &w, access.address())?))
                 }) else {
                     // No watchpoint claims it: one was removed between the
                     // access and now. The core has stopped all the same.
@@ -1632,9 +1757,7 @@ impl<'a> MachineTarget<'a> {
                 self.pending.push_back(Pending {
                     stop: Stop {
                         cpu,
-                        kind: StopKind::Watchpoint {
-                            addr: watch.reported(access.address(), compared),
-                        },
+                        kind: StopKind::Watchpoint { addr },
                     },
                     cause: Cause::Observed(watch),
                 });
