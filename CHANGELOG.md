@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.7](https://github.com/rsemu/rsemu-host/compare/v0.2.6...v0.2.7) - 2026-12-23
+
+### Added
+
+- *(gdb)* hit a watchpoint through its bit-band alias on an M-profile core
+
+### Fixed
+
+- *(gdb)* end a free-running slice on the scheduler's quantum grid
+
+### Other
+
+- *(gdb)* say which cores are observed, polled and refused
+- *(gdb)* watchpoints on the M-profile and AArch32 A-profile cores
 ## [0.2.6](https://github.com/rsemu/rsemu-host/compare/v0.2.5...v0.2.6) - 2026-12-23
 
 ### Fixed
