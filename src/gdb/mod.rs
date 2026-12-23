@@ -34,9 +34,72 @@
 //! builds a `MemAttrs`, so honouring the invariant is a property of the code's
 //! shape rather than of everyone remembering.
 //!
-//! It matters more here than anywhere else because watchpoints are *polled*:
-//! the watched bytes are re-read after every clock tick, so one non-debug read
-//! would be a side effect a million times a second.
+//! It matters more here than anywhere else because a watchpoint on a core
+//! that cannot report its accesses is *polled*: the watched bytes are re-read
+//! after every clock tick, so one non-debug read would be a side effect a
+//! million times a second.
+//!
+//! # Watchpoints
+//!
+//! `Z2`, `Z3` and `Z4` — `watch`, `rwatch` and `awatch` — are served in one of
+//! two ways, chosen per watchpoint from the thread it was set on:
+//!
+//! * **Observed**, when every CPU in that thread's address space reports its
+//!   guest's data accesses
+//!   ([`Device::access_watch_kinds`](rsemu_core::device::Device::access_watch_kinds);
+//!   today the A64 core and the x86 core). The stub hands each of those
+//!   cores the armed ranges through
+//!   [`Machine::attach_access_watch`](rsemu_core::machine::Machine::attach_access_watch)
+//!   and the core stops itself. `Z2` stops on any store that touches the
+//!   range, **including one that writes the value already there**; `Z3` on
+//!   any load; `Z4` on either. The reply is `T05thread:<n>;watch:<addr>;`,
+//!   `rwatch` or `awatch` by the kind of the watchpoint that was hit, and
+//!   the thread is the CPU that made the access.
+//! * **Polled**, on every other core, and for `Z2` only: the bytes are
+//!   compared with a shadow copy after every tick, so a store is seen when it
+//!   *changes* a byte. `Z3` and `Z4` get the empty reply there, which is how a
+//!   client learns the kind is not available: a read leaves nothing behind to
+//!   poll for, and they are refused rather than faked.
+//!
+//! What that leaves a user to know:
+//!
+//! * **What is seen.** An observed watchpoint sees what the *guest program*
+//!   does — the accesses [`rsemu_core::exec::observe`] lists. A device
+//!   writing by DMA, and the debugger's own `M` and `X`, are not accesses the
+//!   processor made and do not stop it. A polled `Z2` sees a changed byte
+//!   whoever changed it, except the debugger.
+//! * **The address is the one the guest program uses.** A watchpoint is
+//!   matched against the address the core reports for the access
+//!   ([`MemAccess::address`](rsemu_core::exec::observe::MemAccess::address)):
+//!   virtual on AArch64, linear on x86. That is the address a `Z` packet
+//!   carries and the one `m` reads through
+//!   [`Device::debug_translate`](rsemu_core::device::Device::debug_translate),
+//!   so for a flat guest — and for a paged one watched at the virtual address
+//!   its program uses — the two agree and nothing is translated. Where they
+//!   part: an observed watchpoint follows the *address*, not the memory, so
+//!   the same page reached through a second mapping is not watched, where a
+//!   polled one reads through the mapping it was given and sees the bytes
+//!   change. On x86 with a segment whose base is not zero the linear address
+//!   is the one to give, as it is for `m`. On AArch64 with top-byte-ignore on,
+//!   the reported address keeps the pointer's tag byte, so a watchpoint set
+//!   on the untagged address is not hit through a tagged pointer.
+//! * **The program counter is past the instruction.** The core stops when the
+//!   instruction that made the access is complete — the store is in memory,
+//!   the load in its register — and nothing after it has run. The protocol's
+//!   documentation gives a watchpoint stop a data address and says nothing of
+//!   the program counter; this is the convention of hardware that reports a
+//!   data breakpoint as a trap, which x86 is. AArch64 hardware reports a
+//!   watchpoint *before* the instruction, and a client that assumes so will
+//!   step once more before it looks. Rewinding instead would run the
+//!   instruction twice.
+//! * **Speed.** With only observed watchpoints armed, a machine with one CPU
+//!   runs in whole slices and the run returns on the instruction; a
+//!   translating engine interprets while it is watched. With several CPUs, or
+//!   with a breakpoint or a polled watchpoint armed as well, the machine is
+//!   walked a tick at a time so that every CPU is on the instruction.
+//!
+//! The watch is taken off the cores again when the watchpoint is removed and
+//! when the client goes away ([`DebugTarget::client_gone`]).
 //!
 //! # Stopping the world
 //!
@@ -64,10 +127,10 @@
 //!
 //! # What is not here
 //!
-//! * **Read and access watchpoints.** `Z3` and `Z4` need to observe a guest
-//!   *read*, which needs a hook on the access path; `core::space` has none, and
-//!   a debug read cannot see one. They are refused, not faked. `Z2` — stop when
-//!   the watched bytes change — is polled and does work.
+//! * **Read and access watchpoints on a core that reports no accesses.** `Z3`
+//!   and `Z4` need to observe a guest *read*, which only the core making it
+//!   can. Where it cannot they are refused, not faked — see "Watchpoints"
+//!   above.
 //! * **A register view on `Device`.** There is no route from a `dyn Device` to a
 //!   concrete CPU, so registers are read and written through the device's
 //!   snapshot chunk with a per-class byte map. See [`rsemu_core::debug`].
@@ -103,7 +166,7 @@ use rsemu_core::machine::Machine;
 pub use stub::Outcome;
 pub use target::{
     DebugTarget, MachineTarget, MemKind, MemRegion, Stop, StopKind, TargetError, TargetResult,
-    memory_map_xml,
+    WatchKind, WatchSupport, memory_map_xml,
 };
 
 /// How long an idle poll waits rather than spinning on a socket that has
@@ -356,6 +419,7 @@ impl GdbServer {
         match outcome {
             Outcome::Kill => {
                 self.conn = None;
+                target.client_gone();
                 return Ok(Progress::Kill);
             }
             Outcome::Detach => {
@@ -374,6 +438,8 @@ impl GdbServer {
             // `D` or simply went away. A machine that kept a frozen watchdog
             // after its debugger hung up would be a machine that never reset.
             target.set_debug_halted(false);
+            // And nothing is listening for a watchpoint.
+            target.client_gone();
             return Ok(Progress::Detached);
         }
         if running {
@@ -495,6 +561,9 @@ pub fn serve(
             }
         }
         if !keep_going(target.machine_mut()) {
+            // The machine outlives this target, and an access watch left on
+            // one of its cores would go on stopping it for nobody.
+            target.client_gone();
             return Ok(ExitReason::Stopped);
         }
     }

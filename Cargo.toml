@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.2", default-features = false }
+rsemu-core = { version = "0.2.11", default-features = false }
 fstool = { version = ">=0.4.26, <0.4.28", default-features = false, features = ["gzip", "zstd"], optional = true }
 minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
 oxideav-png = { version = "0.1.12", default-features = false, optional = true }
@@ -47,7 +47,10 @@ rsemu-dev-apple = { version = "0.2", features = ["machine-apple1"] }
 # beside a 6502, `riscv-virt` on its translating engines, and the USB mouse a
 # VNC pointer drives, and the bus fabrics they sit on.
 rsemu-bus = { version = "0.2", features = ["bus-usb"] }
-rsemu-cpu-arm = { version = "0.4", features = ["cpu-arm-v7m"] }
+# The A64 core and the x86 core are the two that report their guest's memory
+# accesses, which is what tests/gdb_watch.rs sets `Z2`/`Z3`/`Z4` on.
+rsemu-cpu-arm = { version = "0.4.17", features = ["cpu-arm-v7m", "cpu-arm-a64"] }
+rsemu-cpu-x86 = { version = "0.4.8", features = ["cpu-x86"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
 rsemu-dev-platform = { version = "0.2", features = ["machine-riscv-virt", "cpu-riscv-lift", "jit"] }
@@ -70,7 +73,7 @@ dev-medium = ["rsemu-core/dev-medium"]
 display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png"]
 
 # The gdbstub (src/host/gdb): the GDB remote serial protocol over TCP —
-# registers, memory, breakpoints and write watchpoints, a machine's CPUs as GDB
+# registers, memory, breakpoints and watchpoints, a machine's CPUs as GDB
 # threads, and `qXfer:features:read` target descriptions generated from each
 # core's register map, which is what lets gdb debug an architecture it was never
 # compiled to know about. Hand-rolled TCP and packet parsing on `std::net`; no

@@ -37,6 +37,7 @@ pub mod machine {
             rsemu_cpu_mos6502::register(&mut c)?;
             rsemu_cpu_riscv::register(&mut c)?;
             rsemu_cpu_arm::register(&mut c)?;
+            rsemu_cpu_x86::register(&mut c)?;
             rsemu_bus::register(&mut c)?;
             rsemu_dev_apple::register(&mut c)?;
             rsemu_dev_pc::register(&mut c)?;
@@ -121,6 +122,10 @@ pub mod host {
                 &rsemu_cpu_mos6502::gdb::MOS6502,
                 &rsemu_cpu_riscv::gdb::RISCV,
                 &rsemu_cpu_arm::gdb::V7M,
+                &rsemu_cpu_arm::gdb::A64,
+                &rsemu_cpu_x86::gdb::I386,
+                &rsemu_cpu_x86::gdb::AMD64,
+                &rsemu_cpu_x86::gdb::I8086,
             ];
         }
     }

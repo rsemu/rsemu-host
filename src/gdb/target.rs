@@ -12,9 +12,9 @@
 //! invariant 5. There is exactly one place in this file that builds a
 //! `MemAttrs`, [`debug_attrs`], and it starts from [`MemAttrs::DEBUG`]. A
 //! debugger read must not acknowledge an interrupt, pop a FIFO or advance a
-//! pointer, and the watchpoint implementation below *polls memory after every
-//! instruction*, so a single careless access would be a side effect a thousand
-//! times a second.
+//! pointer, and the polled half of the watchpoint implementation below *reads
+//! memory after every instruction*, so a single careless access would be a
+//! side effect a thousand times a second.
 //!
 //! **Every address in a packet is virtual.** `m`, `M`, `X` and the `Z` packets
 //! name addresses the *guest* uses, so with an MMU on they are not the
@@ -46,8 +46,14 @@
 use ::core::fmt;
 use ::core::fmt::Write as _;
 
+use std::sync::Arc;
+
 use rsemu_core::clock::GlobalTime;
 use rsemu_core::device::DeviceClass;
+use rsemu_core::exec::Access;
+use rsemu_core::exec::observe::{
+    AccessKinds, AccessObserver, AccessWatch, MemAccess, Verdict, WatchSet,
+};
 use rsemu_core::machine::Machine;
 use rsemu_core::space::{AddressSpace, MemAttrs, RequesterId};
 use rsemu_core::state::{ChunkReader, MachineShape, StateReader, StateWriter};
@@ -172,9 +178,18 @@ pub enum StopKind {
         /// have. (GDB manual, "Stop Reply Packets".)
         hardware: bool,
     },
-    /// A `Z2` watchpoint's memory changed.
+    /// A watchpoint was hit: the watched bytes changed, or the guest accessed
+    /// them.
+    ///
+    /// Which of `watch`, `rwatch` and `awatch` the stop reply says is the
+    /// [`WatchKind`] of the watchpoint that was hit, and it is not in this
+    /// variant, which predates read and access watchpoints and cannot grow a
+    /// field without breaking every `match` on it. The target is asked
+    /// instead: [`DebugTarget::watch_stop_kind`].
     Watchpoint {
-        /// The first address in the watched range whose value changed.
+        /// An address inside the watched range: the range's first address
+        /// for a polled watchpoint, and the first watched byte the access
+        /// touched for an observed one.
         addr: u64,
     },
     /// The client sent Ctrl-C.
@@ -203,15 +218,75 @@ impl Stop {
     }
 }
 
+/// Which of the three watchpoint packets a watchpoint was set with.
+///
+/// What [`DebugTarget::add_watchpoint_kind`] is told, and what
+/// [`DebugTarget::watch_stop_kind`] answers so that a stop reply can say
+/// `watch`, `rwatch` or `awatch` (GDB manual, "Stop Reply Packets").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WatchKind {
+    /// `Z2`: stop when the guest writes the watched bytes.
+    Write,
+    /// `Z3`: stop when the guest reads them.
+    Read,
+    /// `Z4`: stop on either.
+    Access,
+}
+
+impl WatchKind {
+    /// The kind a `Z`/`z` packet's type digit names: `2`, `3` or `4`.
+    #[must_use]
+    pub const fn from_packet_type(digit: u8) -> Option<WatchKind> {
+        match digit {
+            b'2' => Some(WatchKind::Write),
+            b'3' => Some(WatchKind::Read),
+            b'4' => Some(WatchKind::Access),
+            _ => None,
+        }
+    }
+
+    /// The name a stop reply gives a hit: `watch`, `rwatch` or `awatch`.
+    #[must_use]
+    pub const fn stop_reason(self) -> &'static str {
+        match self {
+            WatchKind::Write => "watch",
+            WatchKind::Read => "rwatch",
+            WatchKind::Access => "awatch",
+        }
+    }
+
+    /// The guest accesses a watchpoint of this kind is armed for.
+    const fn accesses(self) -> AccessKinds {
+        match self {
+            WatchKind::Write => AccessKinds::STORE,
+            WatchKind::Read => AccessKinds::LOAD,
+            WatchKind::Access => AccessKinds::ALL,
+        }
+    }
+}
+
 /// Which watchpoint kinds a target can honour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WatchSupport {
-    /// `Z2` — stop when the watched bytes change.
+    /// `Z2` — stop when the guest writes the watched bytes.
     pub write: bool,
     /// `Z3` — stop when the guest reads the watched bytes.
     pub read: bool,
     /// `Z4` — stop on either.
     pub access: bool,
+}
+
+impl WatchSupport {
+    /// Whether a watchpoint of `kind` can be set.
+    #[must_use]
+    pub const fn allows(self, kind: WatchKind) -> bool {
+        match kind {
+            WatchKind::Write => self.write,
+            WatchKind::Read => self.read,
+            WatchKind::Access => self.access,
+        }
+    }
 }
 
 /// What a region of the guest's address space is, as far as GDB's memory map
@@ -415,6 +490,14 @@ pub trait DebugTarget {
         WatchSupport::default()
     }
 
+    /// Which watchpoint kinds this target honours **for `cpu`**, which is
+    /// what the `Z` packets ask: on a machine with two kinds of processor
+    /// the answer is not one answer. Defaults to
+    /// [`watch_support`](DebugTarget::watch_support) for every CPU.
+    fn watch_support_for(&self, _cpu: usize) -> WatchSupport {
+        self.watch_support()
+    }
+
     /// Arm a write watchpoint over `len` bytes at `addr`, as `cpu` sees it.
     ///
     /// **`addr` is virtual, and it belongs to a CPU**, exactly as in
@@ -430,6 +513,69 @@ pub trait DebugTarget {
     fn remove_watchpoint(&mut self, _cpu: usize, _addr: u64, _len: u64) -> TargetResult<()> {
         Err(TargetError::Unsupported)
     }
+
+    /// Arm a watchpoint of `kind` over `len` bytes at `addr`, as `cpu` sees
+    /// it: what `Z2`, `Z3` and `Z4` call. Arming one twice is not an error.
+    ///
+    /// The stub calls this only for a kind
+    /// [`watch_support_for`](DebugTarget::watch_support_for) allows. The
+    /// default serves [`WatchKind::Write`] with
+    /// [`add_watchpoint`](DebugTarget::add_watchpoint) and refuses the rest,
+    /// which is what a target written before this method existed does.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError::Unsupported`] for a kind this target cannot serve.
+    fn add_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        match kind {
+            WatchKind::Write => self.add_watchpoint(cpu, addr, len),
+            _ => Err(TargetError::Unsupported),
+        }
+    }
+
+    /// Disarm a watchpoint of `kind`: `z2`, `z3` and `z4`. Disarming one
+    /// that is not set is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError::Unsupported`] for a kind this target cannot serve.
+    fn remove_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        match kind {
+            WatchKind::Write => self.remove_watchpoint(cpu, addr, len),
+            _ => Err(TargetError::Unsupported),
+        }
+    }
+
+    /// The kind of the watchpoint behind the last
+    /// [`StopKind::Watchpoint`] this target returned from
+    /// [`step`](DebugTarget::step) or [`resume`](DebugTarget::resume).
+    ///
+    /// Asked once, straight after such a stop, because [`StopKind`] has no
+    /// room to say it. Defaults to [`WatchKind::Write`], the only kind there
+    /// was.
+    fn watch_stop_kind(&self) -> WatchKind {
+        WatchKind::Write
+    }
+
+    /// Told that the client has gone: it detached, killed the session or
+    /// hung up.
+    ///
+    /// Defaults to doing nothing. A machine uses it to take its access
+    /// observers off the processors, so that a guest nobody is debugging
+    /// runs as one that never was debugged.
+    fn client_gone(&mut self) {}
 
     /// Run one instruction on `cpu`.
     fn step(&mut self, cpu: usize) -> TargetResult<Stop>;
@@ -606,6 +752,49 @@ struct Watch {
     shadow: Vec<u8>,
 }
 
+/// A watchpoint served by the guest memory access observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Observed {
+    /// The CPU the client had selected, whose address space `addr` is in.
+    cpu: usize,
+    kind: WatchKind,
+    addr: u64,
+    len: u64,
+}
+
+impl Observed {
+    /// The last watched address. A range that would run off the top of the
+    /// address space ends there.
+    const fn last(&self) -> u64 {
+        self.addr.saturating_add(self.len - 1)
+    }
+
+    /// Whether an access of `width` bytes at `address` touches this range.
+    fn touched_by(&self, address: u64, width: u64) -> bool {
+        let end = address.wrapping_add(width - 1);
+        if end < address {
+            // Off the top of the address space and round to zero, as
+            // `WatchSet::hits` reads it.
+            return self.last() >= address || self.addr <= end;
+        }
+        self.addr <= end && self.last() >= address
+    }
+}
+
+/// The observer every observed watchpoint shares: it stops the core.
+///
+/// Nothing to decide, because the [`WatchSet`] it is attached with already
+/// holds exactly the armed ranges, per kind, and a core only reports an
+/// access the set covers.
+#[derive(Debug)]
+struct StopOnAccess;
+
+impl AccessObserver for StopOnAccess {
+    fn access(&self, _access: &MemAccess) -> Verdict {
+        Verdict::Stop
+    }
+}
+
 /// An armed breakpoint: an address, and which `Z` packet set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Breakpoint {
@@ -626,21 +815,35 @@ struct Breakpoint {
 /// nothing at all while none is, it works identically in RAM and ROM, and it
 /// cannot corrupt the guest.
 ///
-/// # Watchpoints are polled
+/// # Watchpoints are observed where a core can, and polled where it cannot
 ///
-/// `Z2` is honoured the same way: the watched bytes are read (with
-/// [`MemAttrs::debug`] set, so the read itself cannot be what changed them) after
-/// every tick and compared against a shadow copy. `Z3` and `Z4` — read and
-/// access watchpoints — are **not** implementable here, and are refused rather
-/// than faked: seeing a guest *read* requires interposing on the access path,
-/// and `core::space` exposes no hook to interpose with. See the module docs of
-/// [`super`].
+/// A processor that reports its guest's data accesses
+/// ([`Device::access_watch_kinds`](rsemu_core::device::Device::access_watch_kinds),
+/// the seam of [`rsemu_core::exec::observe`]) serves all three kinds: `Z2`
+/// stops on a store to the range whether or not it changes a byte, `Z3` on a
+/// load from it, `Z4` on either. The core stops when the instruction that
+/// made the access is complete, so no other instruction has run, and a
+/// machine with one CPU runs at full speed until then.
+///
+/// On every other processor `Z2` is honoured the way a breakpoint is: the
+/// watched bytes are read (with [`MemAttrs::debug`] set, so the read itself
+/// cannot be what changed them) after every tick and compared against a
+/// shadow copy, which sees a *change* and not a store of the same value.
+/// `Z3` and `Z4` are refused there rather than faked — a read leaves nothing
+/// behind to poll for. The module docs of [`super`] say which watchpoint is
+/// served which way, what address it is matched against, and where the
+/// program counter is when it is reported.
 #[derive(Debug)]
 pub struct MachineTarget<'a> {
     machine: &'a mut Machine,
     cpus: Vec<Cpu>,
     breakpoints: Vec<Breakpoint>,
+    /// The polled watchpoints.
     watchpoints: Vec<Watch>,
+    /// The watchpoints the processors' access observers serve.
+    observed: Vec<Observed>,
+    /// The kind of the watchpoint behind the last watchpoint stop.
+    last_watch: WatchKind,
     /// Per CPU: an address the resume loop must not report until the program
     /// counter has moved off it. Set by [`DebugTarget::begin_resume`].
     suppress: Vec<Option<u64>>,
@@ -693,6 +896,8 @@ impl<'a> MachineTarget<'a> {
             cpus,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
+            observed: Vec::new(),
+            last_watch: WatchKind::Write,
             suppress,
         }
     }
@@ -1102,6 +1307,112 @@ impl<'a> MachineTarget<'a> {
         Ok(())
     }
 
+    /// Whether two CPUs make their accesses in the same address space.
+    fn shares_space(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        let space = |index: usize| self.cpus.get(index).and_then(|cpu| cpu.space);
+        matches!((space(a), space(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// Which of its guest's accesses a CPU can report to an observer.
+    fn observable(&self, cpu: usize) -> AccessKinds {
+        self.cpus
+            .get(cpu)
+            .and_then(|cpu| self.machine.devices().get(cpu.device))
+            .map_or(AccessKinds::NONE, |entry| {
+                entry.device().access_watch_kinds()
+            })
+    }
+
+    /// Whether a watchpoint of `kind` set on `cpu` is served by the access
+    /// observer rather than by polling.
+    ///
+    /// It is when **every CPU in `cpu`'s address space** can report the
+    /// accesses the kind is about. A watchpoint is on memory, and GDB sets
+    /// one for the whole program rather than for a thread, so on a machine
+    /// with several processors on one bus a store by any of them has to be
+    /// seen. Where one of them cannot report, arming the others would be a
+    /// watchpoint that misses silently, so `Z2` is polled as before — the
+    /// poll reads the bytes, whoever wrote them — and `Z3`/`Z4` are refused.
+    fn observes(&self, cpu: usize, kind: WatchKind) -> bool {
+        cpu < self.cpus.len()
+            && (0..self.cpus.len())
+                .filter(|peer| self.shares_space(cpu, *peer))
+                .all(|peer| self.observable(peer).contains(kind.accesses()))
+    }
+
+    /// Give every CPU the watch its observed watchpoints add up to.
+    ///
+    /// Called only when the list changed: attaching throws a translating
+    /// engine's blocks away, and a target with no observed watchpoint never
+    /// touches a core. Returns whether every core accepted.
+    fn rearm(&mut self) -> bool {
+        let mut accepted = true;
+        for index in 0..self.cpus.len() {
+            let mut set = WatchSet::new();
+            for watch in &self.observed {
+                if self.shares_space(watch.cpu, index) {
+                    set.watch(watch.kind.accesses(), watch.addr..=watch.last());
+                }
+            }
+            let watch = (!set.is_empty()).then(|| AccessWatch::new(set, Arc::new(StopOnAccess)));
+            let device = self.cpus[index].device;
+            accepted &= self.machine.attach_access_watch(device, watch);
+        }
+        accepted
+    }
+
+    /// The stop an access observer asked for during the run that has just
+    /// returned, if there was one.
+    ///
+    /// Called after every run while an observed watchpoint is armed, so a
+    /// stop is never left with the machine to be mistaken for a later one.
+    /// Two processors can stop in the same round; the first is reported and
+    /// the other's is dropped, as a second breakpoint hit in the same tick
+    /// is. Its instruction is complete either way.
+    fn access_stop(&mut self) -> Option<Stop> {
+        if self.observed.is_empty() {
+            return None;
+        }
+        for stop in self.machine.take_access_stops() {
+            let Some(cpu) = self.cpus.iter().position(|c| c.device == stop.device) else {
+                continue;
+            };
+            let exit = stop.exit;
+            let wanted = match exit.access {
+                Access::Write => AccessKinds::STORE,
+                Access::Read => AccessKinds::LOAD,
+                _ => continue,
+            };
+            // `detail` is the access's width; the address is its first byte,
+            // which may be below the watched range.
+            let width = exit.detail.max(1);
+            let hit = self.observed.iter().find(|w| {
+                self.shares_space(w.cpu, cpu)
+                    && w.kind.accesses().contains(wanted)
+                    && w.touched_by(exit.address, width)
+            });
+            let (kind, addr) = match hit {
+                // GDB looks the address up among its watchpoints' ranges,
+                // so it is given one inside the range.
+                Some(w) if (w.addr..=w.last()).contains(&exit.address) => (w.kind, exit.address),
+                Some(w) => (w.kind, w.addr),
+                // No watchpoint claims it, which the set the core was given
+                // rules out. The core has stopped all the same.
+                None if exit.access == Access::Write => (WatchKind::Write, exit.address),
+                None => (WatchKind::Read, exit.address),
+            };
+            self.last_watch = kind;
+            return Some(Stop {
+                cpu,
+                kind: StopKind::Watchpoint { addr },
+            });
+        }
+        None
+    }
+
     /// Re-read every watched range, and report the first one that moved.
     fn poll_watchpoints(&mut self) -> TargetResult<Option<(usize, u64)>> {
         if self.watchpoints.is_empty() {
@@ -1127,6 +1438,9 @@ impl<'a> MachineTarget<'a> {
                     hit = Some((cpu, addr));
                 }
             }
+        }
+        if hit.is_some() {
+            self.last_watch = WatchKind::Write;
         }
         Ok(hit)
     }
@@ -1557,16 +1871,106 @@ impl DebugTarget for MachineTarget<'_> {
         Ok(())
     }
 
+    /// What holds for every CPU: `Z2`, which is polled where it cannot be
+    /// observed. [`watch_support_for`](DebugTarget::watch_support_for) is
+    /// the per-CPU answer the `Z` packets use.
     fn watch_support(&self) -> WatchSupport {
         WatchSupport {
             write: true,
-            // Seeing a guest *read* needs a hook on the access path, and
-            // `core::space` has none. Refused rather than faked.
             read: false,
             access: false,
         }
     }
 
+    fn watch_support_for(&self, cpu: usize) -> WatchSupport {
+        WatchSupport {
+            write: true,
+            // Seeing a guest *read* takes a core that reports its accesses.
+            // Refused rather than faked on one that does not.
+            read: self.observes(cpu, WatchKind::Read),
+            access: self.observes(cpu, WatchKind::Access),
+        }
+    }
+
+    fn add_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        self.cpu(cpu)?;
+        if len == 0 {
+            return Err(TargetError::Unsupported);
+        }
+        if self.observes(cpu, kind) {
+            let watch = Observed {
+                cpu,
+                kind,
+                addr,
+                len,
+            };
+            if self.observed.contains(&watch) {
+                return Ok(());
+            }
+            self.observed.push(watch);
+            if self.rearm() {
+                return Ok(());
+            }
+            // A core said it could observe and then refused the watch. Take
+            // the watchpoint back out and serve it the old way if there is
+            // one.
+            self.observed.pop();
+            let _ = self.rearm();
+        }
+        match kind {
+            WatchKind::Write => self.add_watchpoint(cpu, addr, len),
+            _ => Err(TargetError::Unsupported),
+        }
+    }
+
+    fn remove_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        let watch = Observed {
+            cpu,
+            kind,
+            addr,
+            len,
+        };
+        let before = self.observed.len();
+        self.observed.retain(|w| *w != watch);
+        if self.observed.len() != before {
+            let _ = self.rearm();
+            // Whatever a core stopped on belonged to the watchpoint that is
+            // gone, or is about to be reported by nobody.
+            let _ = self.machine.take_access_stops();
+        }
+        match kind {
+            WatchKind::Write => self.remove_watchpoint(cpu, addr, len),
+            _ => Ok(()),
+        }
+    }
+
+    fn watch_stop_kind(&self) -> WatchKind {
+        self.last_watch
+    }
+
+    fn client_gone(&mut self) {
+        if !self.observed.is_empty() {
+            self.observed.clear();
+            let _ = self.rearm();
+            let _ = self.machine.take_access_stops();
+        }
+    }
+
+    /// The polled write watchpoint, on any CPU.
+    /// [`add_watchpoint_kind`](DebugTarget::add_watchpoint_kind) is what
+    /// picks between this and the access observer.
     fn add_watchpoint(&mut self, cpu: usize, addr: u64, len: u64) -> TargetResult<()> {
         if len == 0 || len > 4096 {
             return Err(TargetError::Unsupported);
@@ -1601,8 +2005,15 @@ impl DebugTarget for MachineTarget<'_> {
     fn step(&mut self, cpu: usize) -> TargetResult<Stop> {
         let before_pc = self.pc_of(cpu)?;
         let before_retired = self.retired(cpu)?;
+        let mut observed = None;
         for _ in 0..MAX_TICKS_PER_INSN {
             self.tick()?;
+            // A core an observer stopped has finished its instruction, and
+            // that is where this step ends whichever CPU it was.
+            observed = self.access_stop();
+            if observed.is_some() {
+                break;
+            }
             let moved = match before_retired {
                 Some(before) => self.retired(cpu)? != Some(before),
                 // No retirement counter: fall back to the program counter,
@@ -1616,6 +2027,9 @@ impl DebugTarget for MachineTarget<'_> {
         }
         if let Some(slot) = self.suppress.get_mut(cpu) {
             *slot = None;
+        }
+        if let Some(stop) = observed {
+            return Ok(stop);
         }
         if let Some((watched, addr)) = self.poll_watchpoints()? {
             return Ok(Stop {
@@ -1647,11 +2061,29 @@ impl DebugTarget for MachineTarget<'_> {
         // "attach, look around, continue".
         if self.breakpoints.is_empty() && self.watchpoints.is_empty() {
             let deadline = self.machine.now().saturating_add(FREE_SLICE);
-            self.machine.run_until(deadline)?;
-            return Ok(None);
+            if self.observed.is_empty() {
+                self.machine.run_until(deadline)?;
+                return Ok(None);
+            }
+            // Only observed watchpoints, and one CPU: nothing needs a look
+            // after every tick, because the run itself returns at the close
+            // of the round the core stopped in, on the instruction. With
+            // more than one CPU the others would be up to a quantum past
+            // it, so that machine is walked a tick at a time below, as it
+            // is for a breakpoint.
+            if self.cpus.len() == 1 {
+                self.machine.run_until(deadline)?;
+                return Ok(self.access_stop());
+            }
         }
         for _ in 0..FINE_TICKS {
             self.tick()?;
+            // Before the breakpoints: the access was made by the instruction
+            // that has just finished, and a breakpoint the core now stands
+            // on is the next one's.
+            if let Some(stop) = self.access_stop() {
+                return Ok(Some(stop));
+            }
             if let Some(stop) = self.breakpoint_hit()? {
                 return Ok(Some(stop));
             }

@@ -16,6 +16,7 @@
 //! | `c` `C` `s` `S` `vCont` | continue and step, per thread |
 //! | `Z0` `z0` `Z1` `z1` | breakpoints, software and hardware |
 //! | `Z2` `z2` | write watchpoints, on the selected thread's space |
+//! | `Z3` `z3` `Z4` `z4` | read and access watchpoints, where the target can see a read |
 //! | `H` `qC` `qfThreadInfo` `qsThreadInfo` `T` `qThreadExtraInfo` | CPUs as threads |
 //! | `qSupported` `qXfer:features:read` | negotiation and the target description |
 //! | `qXfer:memory-map:read` | what is mapped where, when the target can say |
@@ -50,7 +51,7 @@ use super::packet::{
     ACK, Event, NAK, frame, hex_decode, parse_hex_u64, parse_hex_usize, push_hex, push_hex_u8,
     push_hex_u64,
 };
-use super::target::{DebugTarget, Stop, StopKind, TargetError, memory_map_xml};
+use super::target::{DebugTarget, Stop, StopKind, TargetError, WatchKind, memory_map_xml};
 
 /// What the caller should do once the stub has processed an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,9 @@ pub struct Stub {
     client_hwbreak: bool,
     /// Why the target last stopped, for `?`.
     last_stop: Stop,
+    /// Which kind of watchpoint `last_stop` was, when it was one: the name
+    /// its stop reply carries.
+    last_watch: WatchKind,
     /// The last packet sent, for a `-` retransmission.
     last_sent: Vec<u8>,
 }
@@ -160,6 +164,7 @@ impl Stub {
                 cpu: 0,
                 kind: StopKind::Trap,
             },
+            last_watch: WatchKind::Write,
             last_sent: Vec::new(),
         }
     }
@@ -221,13 +226,25 @@ impl Stub {
             }
             StopKind::Breakpoint { .. } => {}
             StopKind::Watchpoint { addr } => {
-                payload.extend_from_slice(b"watch:");
+                // `watch`, `rwatch` or `awatch`, then the data address.
+                payload.extend_from_slice(self.last_watch.stop_reason().as_bytes());
+                payload.push(b':');
                 push_hex_u64(&mut payload, addr);
                 payload.push(b';');
             }
             StopKind::Trap | StopKind::Interrupt => {}
         }
         self.send(&payload, out);
+    }
+
+    /// Take a stop the target reported from a step or a resume.
+    fn stopped(&mut self, stop: Stop, target: &dyn DebugTarget) {
+        self.running = false;
+        self.query_thread = stop.cpu;
+        self.last_stop = stop;
+        if matches!(stop.kind, StopKind::Watchpoint { .. }) {
+            self.last_watch = target.watch_stop_kind();
+        }
     }
 
     /// Process one framer event.
@@ -302,9 +319,7 @@ impl Stub {
         match target.resume() {
             Ok(None) => {}
             Ok(Some(stop)) => {
-                self.running = false;
-                self.query_thread = stop.cpu;
-                self.last_stop = stop;
+                self.stopped(stop, target);
                 self.send_stop(out);
             }
             Err(e) => {
@@ -703,9 +718,7 @@ impl Stub {
         }
         match target.step(cpu) {
             Ok(stop) => {
-                self.running = false;
-                self.query_thread = stop.cpu;
-                self.last_stop = stop;
+                self.stopped(stop, target);
                 self.send_stop(out);
             }
             Err(e) => self.send_error(&e, out),
@@ -875,17 +888,23 @@ impl Stub {
             // was asked for still has to be remembered: the stop reply that
             // reports it is a different packet.
             b'0' | b'1' => target.add_breakpoint(addr, ty == b'1'),
-            b'2' if target.watch_support().write => {
-                target.add_watchpoint(self.query_thread, addr, kind.max(1))
-            }
-            _ => {
-                // An empty reply means "not supported", which is how GDB learns
-                // that `rwatch` and `awatch` are not available here. An `E`
-                // would make it think the watchpoint failed rather than that
-                // the kind does not exist.
-                self.send_empty(out);
-                return Outcome::Continue;
-            }
+            _ => match WatchKind::from_packet_type(ty) {
+                // A watchpoint belongs to the selected thread: its address
+                // is one that CPU uses, and what can be watched depends on
+                // which processor it is.
+                Some(watch) if target.watch_support_for(self.query_thread).allows(watch) => {
+                    target.add_watchpoint_kind(self.query_thread, watch, addr, kind.max(1))
+                }
+                _ => {
+                    // An empty reply means "not supported", which is how GDB
+                    // learns that `rwatch` and `awatch` are not available on
+                    // this processor. An `E` would make it think the
+                    // watchpoint failed rather than that the kind does not
+                    // exist.
+                    self.send_empty(out);
+                    return Outcome::Continue;
+                }
+            },
         };
         match result {
             Ok(()) => self.send_ok(out),
@@ -906,13 +925,15 @@ impl Stub {
         };
         let result = match ty {
             b'0' | b'1' => target.remove_breakpoint(addr, ty == b'1'),
-            b'2' if target.watch_support().write => {
-                target.remove_watchpoint(self.query_thread, addr, kind.max(1))
-            }
-            _ => {
-                self.send_empty(out);
-                return Outcome::Continue;
-            }
+            _ => match WatchKind::from_packet_type(ty) {
+                Some(watch) if target.watch_support_for(self.query_thread).allows(watch) => {
+                    target.remove_watchpoint_kind(self.query_thread, watch, addr, kind.max(1))
+                }
+                _ => {
+                    self.send_empty(out);
+                    return Outcome::Continue;
+                }
+            },
         };
         match result {
             Ok(()) => self.send_ok(out),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::gdb::packet::Framer;
-use crate::gdb::target::{MemKind, MemRegion, TargetResult, WatchSupport};
+use crate::gdb::target::{MemKind, MemRegion, TargetResult, WatchKind, WatchSupport};
 use rsemu_core::debug::{Arch, Feature, RegDesc, RegType};
 
 /// A target with no machine behind it: two "CPUs" with four bytes of state
@@ -12,6 +12,17 @@ struct FakeTarget {
     mem: [u8; 256],
     breakpoints: Vec<(u64, bool)>,
     watchpoints: Vec<(usize, u64, u64)>,
+    /// CPU 1 as a processor that reports its guest's accesses: what it
+    /// answers [`DebugTarget::watch_support_for`]. CPU 0 never can.
+    observing: WatchSupport,
+    /// The read and access watchpoints, which only `observing` lets in.
+    observed: Vec<(usize, WatchKind, u64, u64)>,
+    /// A watchpoint hit for the next step or resume to report.
+    hit: Option<(Stop, WatchKind)>,
+    /// What [`DebugTarget::watch_stop_kind`] answers.
+    hit_kind: WatchKind,
+    /// How many times the session said the client had gone.
+    gone: usize,
     steps: usize,
     resumed: usize,
     began: usize,
@@ -68,6 +79,15 @@ impl FakeTarget {
             mem,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
+            observing: WatchSupport {
+                write: true,
+                read: false,
+                access: false,
+            },
+            observed: Vec::new(),
+            hit: None,
+            hit_kind: WatchKind::Write,
+            gone: 0,
             steps: 0,
             resumed: 0,
             began: 0,
@@ -166,8 +186,56 @@ impl DebugTarget for FakeTarget {
         self.watchpoints.retain(|w| *w != (cpu, addr, len));
         Ok(())
     }
+    fn watch_support_for(&self, cpu: usize) -> WatchSupport {
+        if cpu == 1 {
+            self.observing
+        } else {
+            self.watch_support()
+        }
+    }
+    fn add_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        match kind {
+            // The route a target written before the kinds existed takes.
+            WatchKind::Write => self.add_watchpoint(cpu, addr, len),
+            _ => {
+                self.observed.push((cpu, kind, addr, len));
+                Ok(())
+            }
+        }
+    }
+    fn remove_watchpoint_kind(
+        &mut self,
+        cpu: usize,
+        kind: WatchKind,
+        addr: u64,
+        len: u64,
+    ) -> TargetResult<()> {
+        match kind {
+            WatchKind::Write => self.remove_watchpoint(cpu, addr, len),
+            _ => {
+                self.observed.retain(|w| *w != (cpu, kind, addr, len));
+                Ok(())
+            }
+        }
+    }
+    fn watch_stop_kind(&self) -> WatchKind {
+        self.hit_kind
+    }
+    fn client_gone(&mut self) {
+        self.gone += 1;
+    }
     fn step(&mut self, cpu: usize) -> TargetResult<Stop> {
         self.steps += 1;
+        if let Some((stop, kind)) = self.hit.take() {
+            self.hit_kind = kind;
+            return Ok(stop);
+        }
         let slot = self.regs.get_mut(cpu).ok_or(TargetError::NoSuchCpu)?;
         let pc = u16::from_le_bytes([slot[2], slot[3]]).wrapping_add(1);
         slot[2..4].copy_from_slice(&pc.to_le_bytes());
@@ -184,6 +252,10 @@ impl DebugTarget for FakeTarget {
     }
     fn resume(&mut self) -> TargetResult<Option<Stop>> {
         self.resumed += 1;
+        if let Some((stop, kind)) = self.hit.take() {
+            self.hit_kind = kind;
+            return Ok(Some(stop));
+        }
         if self.resumed >= 3 {
             Ok(Some(Stop {
                 cpu: 0,
@@ -262,6 +334,10 @@ fn a_session_tells_its_target_when_it_has_the_machine_stopped() {
         }
     }
     assert!(detached, "the server never noticed the client hang up");
+    assert_eq!(
+        target.gone, 1,
+        "a target is told once that its client went away"
+    );
     assert_eq!(
         target.halted.last(),
         Some(&false),
@@ -570,6 +646,90 @@ fn breakpoints_and_watchpoints_land_where_they_are_supported() {
         "OK"
     );
     assert!(target.breakpoints.contains(&(0xc020, false)));
+}
+
+/// `Z3` and `Z4` reach a target on the thread whose processor can see a
+/// read, and get the empty reply on one that cannot — on the same machine.
+#[test]
+fn read_and_access_watchpoints_are_offered_per_thread() {
+    let (mut stub, mut target) = (Stub::new(), FakeTarget::new());
+    target.observing = WatchSupport {
+        write: true,
+        read: true,
+        access: true,
+    };
+    // Thread 1's processor reports nothing: refused, and nothing is armed.
+    for packet in [&b"Z3,20,4"[..], b"Z4,20,4", b"z3,20,4", b"z4,20,4"] {
+        assert_eq!(payload(&ask(&mut stub, &mut target, packet)), "");
+    }
+    assert!(target.observed.is_empty());
+    // Thread 2's does.
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Hg2")), "OK");
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Z3,20,4")), "OK");
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Z4,30,1")), "OK");
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Z2,40,2")), "OK");
+    assert_eq!(
+        target.observed,
+        vec![
+            (1, WatchKind::Read, 0x20, 4),
+            (1, WatchKind::Access, 0x30, 1)
+        ]
+    );
+    assert_eq!(target.watchpoints, vec![(1, 0x40, 2)]);
+    // A kind of zero is still a byte, as it is for `Z2`.
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Z3,50,0")), "OK");
+    assert_eq!(target.observed.last(), Some(&(1, WatchKind::Read, 0x50, 1)));
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"z3,50,0")), "OK");
+    // Removal names the kind: `z4` on the read watchpoint's range leaves it.
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"z4,20,4")), "OK");
+    assert_eq!(target.observed.len(), 2);
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"z3,20,4")), "OK");
+    assert_eq!(target.observed, vec![(1, WatchKind::Access, 0x30, 1)]);
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"z4,30,1")), "OK");
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"z2,40,2")), "OK");
+    assert!(target.observed.is_empty() && target.watchpoints.is_empty());
+    // Only the watchpoint types exist past `Z1`.
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"Z5,20,4")), "");
+}
+
+/// The stop reply says which kind of watchpoint was hit, by the name the
+/// protocol gives each: `watch`, `rwatch`, `awatch`, then the data address.
+#[test]
+fn a_watchpoint_stop_is_named_for_its_kind() {
+    let (mut stub, mut target) = (Stub::new(), FakeTarget::new());
+    let stop = |cpu, addr| Stop {
+        cpu,
+        kind: StopKind::Watchpoint { addr },
+    };
+    for (kind, name) in [
+        (WatchKind::Read, "rwatch"),
+        (WatchKind::Access, "awatch"),
+        (WatchKind::Write, "watch"),
+    ] {
+        // From a continue…
+        target.hit = Some((stop(1, 0x1f0), kind));
+        assert_eq!(ask(&mut stub, &mut target, b"c"), "+");
+        let mut out = Vec::new();
+        stub.drive(&mut target, &mut out);
+        let reply = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(payload(&reply), format!("T05thread:2;{name}:1f0;"));
+        assert!(!stub.is_running());
+        // …which `?` repeats, whatever the target has stopped for since.
+        target.hit_kind = WatchKind::Write;
+        assert_eq!(
+            payload(&ask(&mut stub, &mut target, b"?")),
+            format!("T05thread:2;{name}:1f0;")
+        );
+        // …and from a step.
+        target.hit = Some((stop(0, 0x20), kind));
+        assert_eq!(
+            payload(&ask(&mut stub, &mut target, b"s")),
+            format!("T05thread:1;{name}:20;")
+        );
+    }
+    // A stop that is not a watchpoint does not ask the target for a kind.
+    target.hit_kind = WatchKind::Access;
+    assert_eq!(payload(&ask(&mut stub, &mut target, b"s")), "T05thread:1;");
 }
 
 #[test]
