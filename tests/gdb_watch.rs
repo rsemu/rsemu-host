@@ -716,6 +716,7 @@ fn physical(gdb: &Session<'_>, addr: u64, len: usize) -> Vec<u8> {
 fn an_a64_watchpoint_under_the_mmu_is_on_the_virtual_address() {
     let (mut machine, cores) = a64(A64_BOARD, "mmu");
     let mut gdb = a64_paged(&mut machine, &cores, 0, VIRT);
+    assert!(!gdb.ask("qSupported").contains("qXfer:memory-map:read+"));
     let value = 0x1122_3344_5566_7788u64.to_le_bytes();
     gdb.target
         .write_physical(0, PHYS, &value)
@@ -1160,7 +1161,18 @@ fn an_x86_watchpoint_in_long_mode_is_on_the_linear_address() {
         0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x40, 0x00, //
         0xeb, 0xee,
     ];
+    // A memory map is a map of the bus, so it is offered while the
+    // addresses a client uses are bus addresses and not once they are
+    // translated: GDB will not read an address its map leaves out.
+    assert!(
+        gdb.ask("qSupported:swbreak+")
+            .contains("qXfer:memory-map:read+")
+    );
     x86_enter(&mut gdb, &cpu, World::Long, &code);
+    assert!(
+        !gdb.ask("qSupported:swbreak+")
+            .contains("qXfer:memory-map:read+")
+    );
     let value = 0x1122_3344_5566_7788u64.to_le_bytes();
     gdb.target
         .write_physical(0, PHYS, &value)
@@ -1403,6 +1415,343 @@ fn one_x86_instruction_that_hits_two_watchpoints_is_two_stops() {
         assert!(now > last, "each stop is a new trip round the loop");
         last = now;
     }
+}
+
+// ---------------------------------------------------------------------------
+// A client rsemu did not write
+// ---------------------------------------------------------------------------
+
+/// Find a GDB to drive, or explain why there is none: `$RSEMU_GDB`, else
+/// `gdb`, else `gdb-multiarch` — what rsemu's `tests/gdb_real_client.rs`
+/// looks for.
+fn find_gdb() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    if let Ok(explicit) = std::env::var("RSEMU_GDB")
+        && !explicit.is_empty()
+    {
+        return Some(explicit);
+    }
+    ["gdb", "gdb-multiarch"]
+        .into_iter()
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .map(String::from)
+}
+
+/// Whether this GDB has a gdbarch for `arch` compiled in, by its own list.
+fn gdb_knows(gdb: &str, arch: &str) -> bool {
+    let want = format!("set architecture {arch}");
+    std::process::Command::new(gdb)
+        .args(["-batch", "-nx", "-ex", "complete set architecture "])
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.trim() == want)
+        })
+}
+
+/// Run `command` to the end, or kill it at `deadline`: its exit status if it
+/// had one, and what it wrote.
+///
+/// A client waiting for a stop reply that never comes waits for ever, and a
+/// test that hangs says less than one that fails with the session so far.
+fn run_with_deadline(
+    mut command: std::process::Command,
+    deadline: std::time::Duration,
+) -> (Option<std::process::ExitStatus>, String, String) {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("gdb runs");
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut text);
+            }
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    (
+        status,
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    )
+}
+
+/// What the real client debugs: a counter in the page mapped away from its
+/// own address, and a word beside it that is only read.
+///
+/// ```text
+///   3000  48 ff 04 25 08 00 40 00   inc qword [0x400008]
+///   3008  48 8b 04 25 00 00 40 00   mov rax, [0x400000]
+///   3010  90                        nop
+///   3011  eb ed                     jmp 0x3000
+/// ```
+///
+/// and, where the session sends it by hand, one instruction that loads from
+/// one place and stores to another:
+///
+/// ```text
+///   3013  48 a5                     movsq
+///   3015  90                        nop
+///   3016  eb fe                     jmp 0x3016
+/// ```
+const X86_COUNTER: [u8; 24] = [
+    0x48, 0xff, 0x04, 0x25, 0x08, 0x00, 0x40, 0x00, //
+    0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, //
+    0x90, 0xeb, 0xed, //
+    0x48, 0xa5, 0x90, 0xeb, 0xfe,
+];
+
+/// `watch`, `rwatch` and `awatch` typed into a real `gdb`, against a 64-bit
+/// guest with paging on.
+///
+/// Every other test in this file is a client of ours reading a stub of ours.
+/// This one asserts on what GDB printed: that it took the stop reply for the
+/// watchpoint it had set, at the instruction after the access, with the
+/// values it read back through `m` on either side of it.
+///
+/// Running a GDB binary is black-box use of a GPL program; nothing here was
+/// taken from its source. **It skips rather than fails** where there is no
+/// `gdb` or the one there is has no x86-64 gdbarch, so `cargo test` stays
+/// hermetic — CI has none. `RSEMU_GDB_DEBUG_REMOTE=1 cargo test --test
+/// gdb_watch a_real_gdb -- --nocapture` prints every packet.
+#[test]
+fn a_real_gdb_sets_and_reports_all_three_kinds_of_watchpoint() {
+    use crate::common::host::gdb::{GdbServer, Progress};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(gdb) = find_gdb() else {
+        eprintln!("skipping: no gdb binary. Set $RSEMU_GDB, or install gdb.");
+        return;
+    };
+    if !gdb_knows(&gdb, "i386:x86-64") {
+        eprintln!("skipping: `{gdb}` has no x86-64 gdbarch, so it cannot attach to this guest.");
+        return;
+    }
+
+    let server = GdbServer::bind(":0").expect("bind an ephemeral loopback port");
+    let port = server.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    // The machine is built on the session's thread: a `Machine` is not
+    // `Send`, and the debugger and the machine share a thread on purpose.
+    let session = std::thread::Builder::new()
+        .name(String::from("gdb-watch-client"))
+        .spawn(move || {
+            let mut server = server;
+            let (mut machine, cpu) = x86_with_core("real-gdb");
+            let mut fixture = x86_session(&mut machine);
+            x86_enter(&mut fixture, &cpu, World::Long, &X86_COUNTER);
+            fixture
+                .target
+                .write_physical(0, PHYS, &0x1122_3344_5566_7788u64.to_le_bytes())
+                .expect("the page is RAM");
+            let mut target = fixture.target;
+            while !flag.load(Ordering::Relaxed) {
+                match server.poll(&mut target) {
+                    Ok(Progress::Kill) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("gdb server: {e}"),
+                }
+            }
+            // Where the counter ended up, under the tables.
+            let mut counter = [0u8; 8];
+            target
+                .read_physical(0, PHYS + 8, &mut counter)
+                .expect("the page is RAM");
+            u64::from_le_bytes(counter)
+        })
+        .expect("spawn");
+
+    let mut script = Vec::new();
+    if std::env::var_os("RSEMU_GDB_DEBUG_REMOTE").is_some() {
+        script.push(String::from("set debug remote 1"));
+    }
+    script.extend(
+        [
+            &format!("target remote 127.0.0.1:{port}")[..],
+            "show architecture",
+            "printf \"RSEMU pc0 [%#lx]\\n\", $pc",
+            // `watch`: the counter, which the `inc` both loads and stores.
+            "watch *(unsigned long *) 0x400008",
+            "continue",
+            "printf \"RSEMU pc1 [%#lx]\\n\", $pc",
+            "continue",
+            "printf \"RSEMU pc2 [%#lx]\\n\", $pc",
+            "delete",
+            // `rwatch`: the word the `mov` loads and nothing stores to.
+            "rwatch *(unsigned long *) 0x400000",
+            "continue",
+            "printf \"RSEMU pc3 [%#lx]\\n\", $pc",
+            "delete",
+            // `awatch` on the counter again: an access watchpoint reports
+            // the change the `inc` makes.
+            "awatch *(unsigned long *) 0x400008",
+            "continue",
+            "printf \"RSEMU pc4 [%#lx]\\n\", $pc",
+            "delete",
+            // An access watchpoint on the word that is only read reports
+            // its value, and one byte of it is enough to be hit by the
+            // quadword load.
+            "awatch *(unsigned char *) 0x400003",
+            "continue",
+            "printf \"RSEMU pc5 [%#lx]\\n\", $pc",
+            "delete",
+            // Two at once, one instruction apart.
+            "watch *(unsigned long *) 0x400008",
+            "rwatch *(unsigned long *) 0x400000",
+            "continue",
+            "printf \"RSEMU pc6 [%#lx]\\n\", $pc",
+            "continue",
+            "printf \"RSEMU pc7 [%#lx]\\n\", $pc",
+            "delete",
+            "printf \"RSEMU counter [%lu]\\n\", *(unsigned long *) 0x400008",
+            // One instruction, two watchpoints: the stub reports the load
+            // and then, at the next resume, the store.
+            "set $pc = 0x3013",
+            "set $rsi = 0x400000",
+            "set $rdi = 0x400010",
+            "rwatch *(unsigned long *) 0x400000",
+            "watch *(unsigned long *) 0x400010",
+            "break *0x3016",
+            "continue",
+            "printf \"RSEMU pc8 [%#lx]\\n\", $pc",
+            "continue",
+            "printf \"RSEMU pc9 [%#lx]\\n\", $pc",
+            "continue",
+            "printf \"RSEMU pc10 [%#lx]\\n\", $pc",
+            "detach",
+        ]
+        .map(String::from),
+    );
+    let mut command = std::process::Command::new(&gdb);
+    command.arg("-batch").arg("-nx");
+    for line in &script {
+        command.arg("-ex").arg(line);
+    }
+    let (status, stdout, stderr) = run_with_deadline(command, std::time::Duration::from_secs(120));
+    stop.store(true, Ordering::Relaxed);
+    let counter = session.join().expect("the session thread");
+    println!("--- gdb stdout ---\n{stdout}\n--- gdb stderr ---\n{stderr}");
+    let all = format!("{stdout}\n{stderr}");
+    // The session in order: each needle is looked for after the last.
+    let mut from = 0;
+    let mut says = |needle: &str| match stdout[from..].find(needle) {
+        Some(at) => from += at + needle.len(),
+        None => panic!(
+            "gdb never said `{needle}` (after byte {from}).\n--- stdout ---\n{stdout}\n\
+             --- stderr ---\n{stderr}"
+        ),
+    };
+
+    says("(currently \"i386:x86-64\")");
+    says("RSEMU pc0 [0x3000]");
+    // `watch`: twice round the loop, the stop on the instruction after the
+    // `inc` each time, and the values GDB read on either side.
+    says("Hardware watchpoint 1: *(unsigned long *) 0x400008");
+    says("Hardware watchpoint 1: *(unsigned long *) 0x400008");
+    says("Old value = 0");
+    says("New value = 1");
+    says("RSEMU pc1 [0x3008]");
+    says("Hardware watchpoint 1: *(unsigned long *) 0x400008");
+    says("Old value = 1");
+    says("New value = 2");
+    says("RSEMU pc2 [0x3008]");
+    // `rwatch`: the load, reported with the value that was read.
+    says("Hardware read watchpoint 2: *(unsigned long *) 0x400000");
+    says("Hardware read watchpoint 2: *(unsigned long *) 0x400000");
+    says("Value = 1234605616436508552");
+    says("RSEMU pc3 [0x3010]");
+    // `awatch` on the counter: the next `inc`.
+    says("Hardware access (read/write) watchpoint 3: *(unsigned long *) 0x400008");
+    says("Hardware access (read/write) watchpoint 3: *(unsigned long *) 0x400008");
+    says("Old value = 2");
+    says("New value = 3");
+    says("RSEMU pc4 [0x3008]");
+    // `awatch` on a byte of the word that is only read: 0x55 is its fourth.
+    says("Hardware access (read/write) watchpoint 4: *(unsigned char *) 0x400003");
+    says("Hardware access (read/write) watchpoint 4: *(unsigned char *) 0x400003");
+    says("Value = 85 'U'");
+    says("RSEMU pc5 [0x3010]");
+    // Both armed: from after the load, the `inc` comes first.
+    says("Hardware watchpoint 5: *(unsigned long *) 0x400008");
+    says("Hardware read watchpoint 6: *(unsigned long *) 0x400000");
+    says("Hardware watchpoint 5: *(unsigned long *) 0x400008");
+    says("Old value = 3");
+    says("New value = 4");
+    says("RSEMU pc6 [0x3008]");
+    says("Hardware read watchpoint 6: *(unsigned long *) 0x400000");
+    says("Value = 1234605616436508552");
+    says("RSEMU pc7 [0x3010]");
+    says("RSEMU counter [4]");
+    // The string move: its load, then — from the same place, because the
+    // stub kept it — its store, and only then the breakpoint two
+    // instructions on.
+    says("Hardware read watchpoint 7: *(unsigned long *) 0x400000");
+    says("Hardware watchpoint 8: *(unsigned long *) 0x400010");
+    says("Hardware read watchpoint 7: *(unsigned long *) 0x400000");
+    says("Value = 1234605616436508552");
+    says("RSEMU pc8 [0x3015]");
+    says("Hardware watchpoint 8: *(unsigned long *) 0x400010");
+    says("Old value = 0");
+    says("New value = 1234605616436508552");
+    says("RSEMU pc9 [0x3015]");
+    says("Breakpoint 9, 0x0000000000003016");
+    says("RSEMU pc10 [0x3016]");
+
+    for bad in [
+        "Architecture rejected target-supplied description",
+        "Truncated register",
+        "Remote failure reply",
+        "Cannot access memory",
+        "Remote communication error",
+        "Ignoring packet error",
+        "Could not insert",
+        "Software watchpoint",
+        "not supported",
+    ] {
+        assert!(
+            !all.contains(bad),
+            "gdb reported `{bad}`:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    }
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "gdb did not finish cleanly: {status:?}"
+    );
+    // And the guest did what GDB said it did — no instruction ran twice.
+    assert!(counter >= 4, "the counter is {counter}");
 }
 
 // ---------------------------------------------------------------------------

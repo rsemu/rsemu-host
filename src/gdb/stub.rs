@@ -29,7 +29,8 @@
 //! Anything else gets an empty reply, which is the protocol's "I do not know
 //! that packet" and is what GDB expects for everything it probes. That list is
 //! not a guess: `RSEMU_GDB_DEBUG_REMOTE=1 cargo test --test gdb_real_client`
-//! prints every packet a real GDB sends over a whole session, and the only two
+//! in rsemu (and `--test gdb_watch a_real_gdb` here, for the watchpoint
+//! packets) prints every packet a real GDB sends over a whole session, and the only two
 //! it sends that end up here are `vMustReplyEmpty` and `qTStatus`, both of
 //! which are *supposed* to be answered this way.
 //!

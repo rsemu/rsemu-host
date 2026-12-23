@@ -2418,6 +2418,12 @@ impl DebugTarget for MachineTarget<'_> {
     /// nothing here has to decide whether `vFlashWrite` will work: only a
     /// region that has already promised it is offered.
     ///
+    /// **Only while the CPU is not translating**, because the ranges are bus
+    /// addresses: see the first lines of the body. A client fetches the map
+    /// once, so one that attached before the guest turned its MMU on keeps
+    /// the map it was given; `set mem inaccessible-by-default off` is what
+    /// that session needs to read a virtual address the map does not list.
+    ///
     /// Adjacent ranges of the same kind are merged. The flat view splits on
     /// every mapping boundary and GDB has no use for the seams; a board with
     /// sixteen consecutive peripheral pages is one `<memory>` element here.
@@ -2425,6 +2431,26 @@ impl DebugTarget for MachineTarget<'_> {
         use rsemu_core::space::{FlatTarget, Perms};
 
         let entry = self.cpu(cpu)?;
+        // The map is of the bus, and a client reads it as a map of the
+        // addresses it uses — which are virtual. With no translation in
+        // force the two are one. With the MMU on they are not, and a map
+        // of physical ranges is then worse than none: GDB refuses, without
+        // sending a packet, to read any address the map leaves out (its
+        // manual, "Memory Region Attributes", `set mem
+        // inaccessible-by-default`), which is most of a paged guest's
+        // address space — a watchpoint there has no value to compare and
+        // is never reported. So a CPU that is translating has no map to
+        // give, and the stub does not offer one.
+        if self
+            .machine
+            .devices()
+            .get(entry.device)
+            .is_some_and(|device| {
+                device.device().debug_translate(0) != rsemu_core::device::DebugTranslation::Identity
+            })
+        {
+            return Err(TargetError::Unsupported);
+        }
         let space = self.space(entry)?;
         // `try_view` rather than `view`, for the reason `monitor_map` gives:
         // a description is a nicety and blocking on a mid-flight retopology
