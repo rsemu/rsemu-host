@@ -619,6 +619,793 @@ fn an_x86_core_serves_write_read_and_access_watchpoints() {
 }
 
 // ---------------------------------------------------------------------------
+// AArch64 with the MMU on
+// ---------------------------------------------------------------------------
+
+/// A load of the doubleword at `x7` and a store of it eight bytes on, for
+/// ever. `x7` is the test's to set, through the core.
+///
+/// ```text
+///   00  f94000e6  ldr x6, [x7]
+///   04  f90004e6  str x6, [x7, #8]
+///   08  17fffffe  b   .-8
+/// ```
+const A64_COPY: [u32; 3] = [0xf940_00e6, 0xf900_04e6, 0x17ff_fffe];
+const A64_COPY_STORE: u64 = 0x04;
+const A64_COPY_BRANCH: u64 = 0x08;
+
+/// Where the paged fixtures put their translation tables, in physical
+/// memory: one page each, adjacent.
+const TABLES: u64 = 0x1_0000;
+/// The virtual page both paged architectures' fixtures map away from its own
+/// address, and the one after it.
+const VIRT: u64 = 0x4000_0000;
+/// The physical pages those two are mapped onto — deliberately not
+/// adjacent, so that an access crossing from the first virtual page to the
+/// second lands in two places.
+const PHYS: u64 = 0x5000;
+const PHYS_NEXT: u64 = 0x9000;
+
+/// Turn the stage 1 MMU of an A64 core on, with `tcr` or-ed into `TCR_EL1`.
+///
+/// A 39-bit address space on a 4 KiB granule, so the walk starts at level 1
+/// (Arm ARM, DDI 0487, D8.2): the first gigabyte is one block mapped onto
+/// itself, which is where the code and these tables are, and the first two
+/// pages of the second gigabyte — [`VIRT`] — are mapped onto [`PHYS`] and
+/// [`PHYS_NEXT`]. Descriptors are valid, with the access flag set and
+/// read-write at EL1 (D8.3); `MAIR_EL1` attribute 0 is normal memory.
+///
+/// The registers are written through the core rather than by guest code:
+/// what is under test is the debugger, and a bring-up sequence in front of
+/// every test would test the core.
+fn a64_mmu_on(gdb: &mut Session<'_>, core: &rsemu_cpu_arm::a64::Cpu, tcr: u64) {
+    const TABLE: u64 = 0b11;
+    const BLOCK: u64 = 0b01 | (1 << 10) | (0b11 << 8);
+    const PAGE: u64 = 0b11 | (1 << 10) | (0b11 << 8);
+    let (l1, l2, l3) = (TABLES, TABLES + 0x1000, TABLES + 0x2000);
+    let mut put = |addr: u64, entry: u64| {
+        gdb.target
+            .write_physical(0, addr, &entry.to_le_bytes())
+            .expect("the tables are in RAM");
+    };
+    put(l1, BLOCK);
+    put(l1 + 8, l2 | TABLE);
+    put(l2, l3 | TABLE);
+    put(l3, PHYS | PAGE);
+    put(l3 + 8, PHYS_NEXT | PAGE);
+
+    let mut sys = core.sysregs();
+    sys.ttbr0 = l1;
+    // T0SZ = 25, a 4 KiB granule, a 40-bit physical size, and no walks
+    // through TTBR1 (EPD1).
+    sys.tcr = 25 | (1 << 23) | (0b010 << 32) | tcr;
+    sys.mair = 0xff;
+    sys.sctlr |= 1;
+    core.set_sysregs(sys);
+}
+
+/// `TCR_EL1.TBI0`: the top byte of a pointer translated through `TTBR0` is
+/// ignored (Arm ARM D8.8, "Address tagging").
+const TCR_TBI0: u64 = 1 << 37;
+
+/// One A64 core with its MMU on, standing on [`A64_COPY`] with `x7` set.
+fn a64_paged<'m>(
+    machine: &'m mut Machine,
+    cores: &[Arc<rsemu_cpu_arm::a64::Cpu>],
+    tcr: u64,
+    x7: u64,
+) -> Session<'m> {
+    let mut gdb = Session::new(machine);
+    gdb.poke(0, &words(&A64_COPY));
+    a64_mmu_on(&mut gdb, &cores[0], tcr);
+    cores[0].set_x(7, x7);
+    gdb
+}
+
+/// What is at a physical address, under the page tables rather than through
+/// them.
+fn physical(gdb: &Session<'_>, addr: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    gdb.target
+        .read_physical(0, addr, &mut out)
+        .expect("the fixture's RAM is readable");
+    out
+}
+
+#[test]
+fn an_a64_watchpoint_under_the_mmu_is_on_the_virtual_address() {
+    let (mut machine, cores) = a64(A64_BOARD, "mmu");
+    let mut gdb = a64_paged(&mut machine, &cores, 0, VIRT);
+    let value = 0x1122_3344_5566_7788u64.to_le_bytes();
+    gdb.target
+        .write_physical(0, PHYS, &value)
+        .expect("the page is RAM");
+    // The debugger's own translation agrees with the tables.
+    assert_eq!(gdb.target.translate(0, VIRT + 8).ok(), Some(PHYS + 8));
+    assert_eq!(gdb.ask("m40000000,8"), "8877665544332211");
+
+    // `Z2` names the address the program uses, and the reply names it back.
+    assert_eq!(gdb.ask("Z2,40000008,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40000008;");
+    assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
+    // The store went where the tables put that address, and `m` reads it
+    // back through them.
+    assert_eq!(physical(&gdb, PHYS + 8, 8), value);
+    assert_eq!(gdb.ask("m40000008,8"), "8877665544332211");
+    assert_eq!(gdb.ask("z2,40000008,8"), "OK");
+
+    // `Z3` and `Z4` the same way.
+    assert_eq!(gdb.ask("Z3,40000000,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:40000000;");
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(gdb.ask("z3,40000000,8"), "OK");
+    assert_eq!(gdb.ask("Z4,40000004,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40000008;");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40000004;");
+    assert_eq!(gdb.ask("z4,40000004,8"), "OK");
+
+    // An observed watchpoint follows the address and not the memory: the
+    // same bytes are also at their own physical address, which the block
+    // over the first gigabyte maps, and the program does not go that way.
+    assert_eq!(gdb.ask("m5008,8"), "8877665544332211");
+    assert_eq!(gdb.ask("Z4,5000,10"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn an_a64_watchpoint_is_hit_by_an_access_that_crosses_into_its_page() {
+    let (mut machine, cores) = a64(A64_BOARD, "cross");
+    // The load is of `…ff4`, inside the first page; the store, eight bytes
+    // on, is of `…ffc` to `…003`: four bytes in each page.
+    let mut gdb = a64_paged(&mut machine, &cores, 0, VIRT + 0xff4);
+    let value = 0xa1a2_a3a4_b1b2_b3b4u64.to_le_bytes();
+    gdb.target
+        .write_physical(0, PHYS + 0xff4, &value)
+        .expect("the page is RAM");
+
+    // A range that itself crosses the boundary, and starts inside the store.
+    assert_eq!(gdb.ask("Z2,40000ffe,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40000ffe;");
+    assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
+    // The two halves of the store are in two physical pages that are not
+    // neighbours, and a read through the tables joins them up again.
+    assert_eq!(physical(&gdb, PHYS + 0xffc, 4), value[..4]);
+    assert_eq!(physical(&gdb, PHYS_NEXT, 4), value[4..]);
+    assert_eq!(gdb.ask("m40000ffc,8"), "b4b3b2b1a4a3a2a1");
+    assert_eq!(gdb.ask("z2,40000ffe,4"), "OK");
+
+    // A range wholly in the second page: the store begins in the first, and
+    // the client is told the first byte it asked about.
+    assert_eq!(gdb.ask("Z2,40001000,2"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40001000;");
+    assert_eq!(gdb.ask("z2,40001000,2"), "OK");
+    // One byte, which an access eight wide covers: the last the store writes.
+    assert_eq!(gdb.ask("Z4,40001003,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40001003;");
+    assert_eq!(gdb.pc(0), A64_COPY_BRANCH, "the store, not the load");
+    assert_eq!(gdb.ask("z4,40001003,1"), "OK");
+    // And the byte after it is nobody's.
+    assert_eq!(gdb.ask("Z4,40001004,4"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("z4,40001004,4"), "OK");
+    // A read watchpoint over the boundary is not the store's business, and
+    // the load stops short of it.
+    assert_eq!(gdb.ask("Z3,40000ffc,8"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn an_a64_watchpoint_is_hit_through_a_tagged_pointer() {
+    let (mut machine, cores) = a64(A64_BOARD, "tbi");
+    // Top-byte-ignore on, and a pointer with a tag in its top byte.
+    let tag = 0xab00_0000_0000_0000u64;
+    let mut gdb = a64_paged(&mut machine, &cores, TCR_TBI0, tag | VIRT);
+    let value = 0x0123_4567_89ab_cdefu64.to_le_bytes();
+    gdb.target
+        .write_physical(0, PHYS, &value)
+        .expect("the page is RAM");
+
+    // Set on the address without the tag, which is the one a client has:
+    // hit, and reported as the address that was set.
+    assert_eq!(gdb.ask("Z2,40000008,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40000008;");
+    assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
+    assert_eq!(physical(&gdb, PHYS + 8, 8), value);
+    assert_eq!(gdb.ask("z2,40000008,8"), "OK");
+    gdb.runs_on(4);
+
+    // Set on a tagged address, hit through a pointer with a different tag:
+    // the reply carries the tag the client used.
+    assert_eq!(gdb.ask("Z3,1200000040000000,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1200000040000000;");
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(gdb.ask("z3,1200000040000000,8"), "OK");
+
+    // The tag is all that is ignored: the next doubleword is not watched.
+    assert_eq!(gdb.ask("Z4,40000010,8"), "OK");
+    gdb.runs_on(4);
+    assert_eq!(gdb.ask("z4,40000010,8"), "OK");
+    assert!(gdb.target.machine_mut().take_access_stops().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Several stops at once
+// ---------------------------------------------------------------------------
+
+/// Where the machine has got to: virtual time and every CPU's program
+/// counter. Two stops reported from the same place have this in common.
+fn place(gdb: &Session<'_>) -> (rsemu_core::clock::GlobalTime, Vec<u64>) {
+    let cpus = gdb.target.cpu_count();
+    (
+        gdb.target.machine().now(),
+        (0..cpus).map(|cpu| gdb.pc(cpu)).collect(),
+    )
+}
+
+/// Two A64 cores on one bus, each about to load a word of its own: the
+/// first `0x1000`, the second `0x2000`, each as its second instruction.
+fn a64_pair_session(machine: &mut Machine) -> Session<'_> {
+    let mut gdb = Session::new(machine);
+    assert_eq!(gdb.target.cpu_count(), 2);
+    gdb.poke(0, &words(&A64_LOOP));
+    gdb.poke(0x100, &words(&A64_OTHER));
+    gdb
+}
+
+#[test]
+fn two_cores_that_stop_in_one_tick_are_reported_one_resume_apart() {
+    let (mut machine, _cores) = a64(A64_PAIR, "both");
+    let mut gdb = a64_pair_session(&mut machine);
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z3,2000,8"), "OK");
+
+    // Both loads retire in the same tick. Thread 1 is reported…
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    let here = place(&gdb);
+    assert_eq!(
+        here.1,
+        [A64_STORE, 0x108],
+        "both cores are past their loads"
+    );
+    assert_eq!(gdb.ask("qC"), "QC1");
+    // …and thread 2 at the next resume, with nothing having run.
+    assert_eq!(gdb.cont(), "T05thread:2;rwatch:2000;");
+    assert_eq!(place(&gdb), here, "the second stop is the same instant");
+    assert_eq!(gdb.ask("qC"), "QC2");
+    assert_eq!(gdb.ask("?"), "T05thread:2;rwatch:2000;");
+
+    // Nothing is left over: the next resume runs, and the stop after it is
+    // a new access. The second core's loop is the shorter.
+    assert_eq!(gdb.cont(), "T05thread:2;rwatch:2000;");
+    assert!(place(&gdb).0 > here.0, "the machine ran");
+}
+
+#[test]
+fn a_step_reports_its_own_thread_first_and_the_other_at_the_next_resume() {
+    let (mut machine, _cores) = a64(A64_PAIR, "step-both");
+    let mut gdb = a64_pair_session(&mut machine);
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z3,2000,8"), "OK");
+
+    // Thread 2 is stepped, so thread 2's access is the step's answer though
+    // thread 1 is the lower number.
+    assert_eq!(gdb.ask("Hg2"), "OK");
+    assert_eq!(gdb.ask("s"), "T05thread:2;", "`movz`");
+    assert_eq!(gdb.ask("s"), "T05thread:2;rwatch:2000;");
+    let here = place(&gdb);
+    // Thread 1's is owed, and the next resume of any kind pays it.
+    assert_eq!(gdb.ask("vCont;s:2"), "T05thread:1;rwatch:1000;");
+    assert_eq!(place(&gdb), here, "nothing was stepped");
+    // Now the step happens.
+    assert_eq!(gdb.ask("vCont;s:2"), "T05thread:2;");
+    assert_eq!(
+        gdb.pc(1),
+        0x104,
+        "the second core's branch, back to its load"
+    );
+}
+
+#[test]
+fn a_watchpoint_removed_while_its_stop_is_pending_is_not_reported() {
+    for kind in ["z3", "z4"] {
+        let (mut machine, _cores) = a64(A64_PAIR, kind);
+        let mut gdb = a64_pair_session(&mut machine);
+        // Thread 1's load is watched whichever kind is under test, and
+        // thread 2's by the kind that is. (`z2` has a test of its own with
+        // a store behind it: the x86 string move below.)
+        assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+        let watch = format!("{},2000,8", &kind[1..]);
+        assert_eq!(gdb.ask(&format!("Z{watch}")), "OK");
+
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+        let here = place(&gdb);
+        // Removed with its stop still queued.
+        assert_eq!(gdb.ask(&format!("z{watch}")), "OK");
+        // The next stop is thread 1's next load, three instructions on, and
+        // not the one that was owed to a watchpoint that no longer exists.
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;", "{kind}");
+        assert!(place(&gdb).0 > here.0, "{kind}: the machine ran");
+        assert_eq!(gdb.ask("z3,1000,8"), "OK");
+        gdb.runs_on(4);
+    }
+}
+
+#[test]
+fn a_pending_stop_survives_its_watchpoint_being_taken_out_and_put_back() {
+    // What a client does around every stop: remove everything it inserted,
+    // look around, and insert it again before resuming.
+    let (mut machine, _cores) = a64(A64_PAIR, "reinsert");
+    let mut gdb = a64_pair_session(&mut machine);
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    let here = place(&gdb);
+    assert_eq!(gdb.ask("z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("z4,2000,8"), "OK");
+    assert_eq!(gdb.ask("m2000,8"), "0000000000000000");
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:2;awatch:2000;");
+    assert_eq!(place(&gdb), here, "the stop that was owed, not a new one");
+
+    // And once the client has gone, nothing is owed to anybody.
+    assert_eq!(gdb.cont(), "T05thread:2;awatch:2000;");
+    gdb.target.client_gone();
+    free_run(&mut gdb.target, 2);
+}
+
+#[test]
+fn a_breakpoint_reached_in_the_tick_of_a_watchpoint_is_reported_after_it() {
+    let (mut machine, _cores) = a64(A64_PAIR, "bp");
+    let mut gdb = a64_pair_session(&mut machine);
+    // The first core's load is watched, and the second core's branch —
+    // which it reaches in the tick of that load — has a breakpoint on it.
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z0,108,4"), "OK");
+
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    let here = place(&gdb);
+    assert_eq!(here.1, [A64_STORE, 0x108]);
+    // The second core is standing on its breakpoint, which a resume would
+    // otherwise take for one it had already been told about.
+    assert_eq!(gdb.cont(), "T05thread:2;");
+    assert_eq!(place(&gdb), here);
+    assert_eq!(gdb.ask("qC"), "QC2");
+
+    // Two breakpoints, two cores, one tick: both are reported. From here
+    // the first core goes `0c`, `04`, `08` and round, and the second `104`,
+    // `108` and round, so the next tick has them on `0c` and `104` together.
+    assert_eq!(gdb.ask("z3,1000,8"), "OK");
+    assert_eq!(gdb.ask("z0,108,4"), "OK");
+    assert_eq!(gdb.ask("Z0,c,4"), "OK");
+    assert_eq!(gdb.ask("Z1,104,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;");
+    let here = place(&gdb);
+    assert_eq!(here.1, [A64_BRANCH, 0x104]);
+    assert_eq!(gdb.cont(), "T05thread:2;");
+    assert_eq!(place(&gdb), here, "one tick, two reports");
+
+    // Run on until the two coincide again. A taken branch costs more than
+    // one tick, so the cores drift against each other; what is asserted is
+    // that every stop on the way is one core's alone, and that the run is
+    // the same run every time.
+    let mut alone = Vec::new();
+    loop {
+        let reply = gdb.cont();
+        let pcs = place(&gdb).1;
+        if reply == "T05thread:1;" && pcs == [A64_BRANCH, 0x104] {
+            break;
+        }
+        alone.push((reply, pcs));
+        assert!(
+            alone.len() < 32,
+            "the cores never coincided again: {alone:x?}"
+        );
+    }
+    assert!(alone.iter().all(|(reply, pcs)| {
+        (reply == "T05thread:1;" && pcs[0] == A64_BRANCH)
+            || (reply == "T05thread:2;" && pcs[1] == 0x104)
+    }));
+    assert!(alone.iter().any(|(reply, _)| reply == "T05thread:2;"));
+    let here = place(&gdb);
+    // A breakpoint deleted with its stop still queued is not reported: the
+    // next stop is the first core's, three instructions on.
+    assert_eq!(gdb.ask("z1,104,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;");
+    assert_eq!(gdb.pc(0), A64_BRANCH);
+    assert!(place(&gdb).0 > here.0, "the machine ran");
+}
+
+// ---------------------------------------------------------------------------
+// x86 in its other worlds
+// ---------------------------------------------------------------------------
+
+/// Build the x86 board, keeping its core.
+fn x86_with_core(tag: &str) -> (Machine, Arc<rsemu_cpu_x86::X86>) {
+    use rsemu_cpu_x86::X86;
+
+    let cores: Arc<Captured<X86>> = Arc::new(Captured::new());
+    let kept = Arc::clone(&cores);
+    let mut bindings = catalog::bindings().expect("this build's bindings");
+    bindings.replace("cpu.x86", move |props| {
+        let cpu = Arc::new(X86::from_props(props)?);
+        kept.push(&cpu);
+        Ok(cpu)
+    });
+    let options = BuildOptions::new()
+        .with_classes(catalog::classes())
+        .with_bindings(bindings);
+    let registry = catalog::registry().expect("a registry");
+    let machine = build(
+        &format!("gdb-watch-x86.{tag}"),
+        X86_BOARD,
+        &registry,
+        &options,
+    )
+    .unwrap_or_else(|e| panic!("the x86 fixture does not realize: {e}"));
+    let cpu = cores.last().expect("the binding captured the core");
+    (machine, cpu)
+}
+
+/// Where the protected-mode fixtures put their code.
+const X86_CODE: u64 = 0x3000;
+/// The linear page the x86 fixtures map away from its own address: the
+/// third 2 MiB of a long-mode space, and the second 4 MiB of a 32-bit one.
+const X86_VIRT: u64 = 0x40_0000;
+
+/// Which protected world to put an x86 core in.
+#[derive(Clone, Copy, PartialEq)]
+enum World {
+    /// Flat 32-bit protected mode with two-level paging.
+    Paged32,
+    /// 64-bit long mode.
+    Long,
+}
+
+/// Put an x86 core that has left its reset vector into `world`, standing on
+/// `code` at [`X86_CODE`].
+///
+/// Either way the low megabytes are mapped onto themselves with one large
+/// page — where the code and the tables are — and the two pages at
+/// [`X86_VIRT`] onto [`PHYS`] and [`PHYS_NEXT`]. The tables are the ones
+/// the Intel SDM volume 3 describes in chapter 4: 32-bit paging with
+/// `CR4.PSE` (§4.3), and 4-level paging (§4.5). The system registers and the
+/// segment caches are written through the core, as `rsemu-cpu-x86`'s own
+/// tests enter these modes, and for the reason [`a64_mmu_on`] gives.
+fn x86_enter(gdb: &mut Session<'_>, cpu: &rsemu_cpu_x86::X86, world: World, code: &[u8]) {
+    use rsemu_cpu_x86::isa::seg;
+    use rsemu_cpu_x86::paging::pte;
+    use rsemu_cpu_x86::prot::{SegReg, ar, cr0, cr4, efer};
+
+    let table = pte::PRESENT | pte::WRITABLE | pte::USER;
+    let large = table | pte::PAGE_SIZE;
+    let mut put = |addr: u64, entry: u64, width: usize| {
+        gdb.target
+            .write_physical(0, addr, &entry.to_le_bytes()[..width])
+            .expect("the tables are in RAM");
+    };
+    let mut sys = cpu.sys();
+    sys.cr0 |= cr0::PE | cr0::PG;
+    sys.cr3 = TABLES;
+    match world {
+        World::Paged32 => {
+            let (dir, tab) = (TABLES, TABLES + 0x1000);
+            put(dir, large, 4);
+            put(dir + 4, tab | table, 4);
+            put(tab, PHYS | table, 4);
+            put(tab + 4, PHYS_NEXT | table, 4);
+            sys.cr4 |= cr4::PSE;
+        }
+        World::Long => {
+            let (pml4, pdpt, dir, tab) =
+                (TABLES, TABLES + 0x1000, TABLES + 0x2000, TABLES + 0x3000);
+            put(pml4, pdpt | table, 8);
+            put(pdpt, dir | table, 8);
+            put(dir, large, 8);
+            put(dir + 16, tab | table, 8);
+            put(tab, PHYS | table, 8);
+            put(tab + 8, PHYS_NEXT | table, 8);
+            sys.cr4 |= cr4::PAE;
+            sys.efer |= efer::LME | efer::LMA;
+        }
+    }
+    let flat = ar::PRESENT | ar::S | ar::RW | ar::ACCESSED | ar::GRANULAR;
+    for index in [seg::DS, seg::ES, seg::SS, seg::FS, seg::GS] {
+        sys.segs[usize::from(index)] = SegReg {
+            selector: 0x10,
+            base: 0,
+            limit: 0xffff_ffff,
+            ar: flat | ar::DB,
+        };
+    }
+    sys.segs[usize::from(seg::CS)] = SegReg {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        ar: flat | ar::CODE | if world == World::Long { ar::L } else { ar::DB },
+    };
+    cpu.set_sys(sys);
+
+    let mut regs = cpu.regs();
+    regs.cs = 0x08;
+    for selector in [
+        &mut regs.ds,
+        &mut regs.es,
+        &mut regs.ss,
+        &mut regs.fs,
+        &mut regs.gs,
+    ] {
+        *selector = 0x10;
+    }
+    regs.rip = X86_CODE;
+    regs.rsp = 0x9000;
+    cpu.set_regs(regs);
+
+    gdb.target
+        .write_physical(0, X86_CODE, code)
+        .expect("the code is in RAM");
+    assert_eq!(gdb.pc(0), X86_CODE);
+}
+
+#[test]
+fn an_x86_watchpoint_in_long_mode_is_on_the_linear_address() {
+    let (mut machine, cpu) = x86_with_core("long");
+    let mut gdb = x86_session(&mut machine);
+    // 3000  48 8b 04 25 00 00 40 00   mov rax, [0x400000]
+    // 3008  48 89 04 25 08 00 40 00   mov [0x400008], rax
+    // 3010  eb ee                     jmp 0x3000
+    let code = [
+        0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, //
+        0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x40, 0x00, //
+        0xeb, 0xee,
+    ];
+    x86_enter(&mut gdb, &cpu, World::Long, &code);
+    let value = 0x1122_3344_5566_7788u64.to_le_bytes();
+    gdb.target
+        .write_physical(0, PHYS, &value)
+        .expect("the page is RAM");
+    assert_eq!(gdb.target.translate(0, X86_VIRT + 8).ok(), Some(PHYS + 8));
+    assert_eq!(gdb.ask("m400000,8"), "8877665544332211");
+
+    assert_eq!(gdb.ask("Z2,400008,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:400008;");
+    assert_eq!(gdb.pc(0), X86_CODE + 0x10, "past the store");
+    assert_eq!(physical(&gdb, PHYS + 8, 8), value);
+    assert_eq!(gdb.ask("m400008,8"), "8877665544332211");
+    assert_eq!(gdb.ask("z2,400008,8"), "OK");
+
+    assert_eq!(gdb.ask("Z3,400000,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:400000;");
+    assert_eq!(gdb.pc(0), X86_CODE + 8, "past the load");
+    assert_eq!(gdb.ask("z3,400000,8"), "OK");
+
+    // One byte of a quadword access, and a range that begins below it.
+    assert_eq!(gdb.ask("Z4,40000f,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40000f;");
+    assert_eq!(gdb.ask("z4,40000f,1"), "OK");
+    assert_eq!(gdb.ask("Z2,400004,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:400008;");
+    assert_eq!(gdb.ask("z2,400004,8"), "OK");
+
+    // The physical address of the same bytes is a linear address too — the
+    // large page over the low megabytes maps it — and not the one used.
+    assert_eq!(gdb.ask("Z4,5000,10"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn an_x86_watchpoint_is_hit_by_an_access_that_crosses_into_its_page() {
+    for world in [World::Long, World::Paged32] {
+        let (mut machine, cpu) = x86_with_core("cross");
+        let mut gdb = x86_session(&mut machine);
+        // A doubleword store of `…ffe` to `…001`, two bytes in each page:
+        //
+        //   3000  a1 fa 0f 40 00   mov eax, [0x400ffa]     (32-bit)
+        //   3005  a3 fe 0f 40 00   mov [0x400ffe], eax
+        //   300a  eb f4            jmp 0x3000
+        //
+        // and in 64-bit mode, where `A1`/`A3` take an eight-byte address,
+        // the ModRM forms of the same two:
+        //
+        //   3000  8b 04 25 fa 0f 40 00   mov eax, [0x400ffa]
+        //   3007  89 04 25 fe 0f 40 00   mov [0x400ffe], eax
+        //   300e  eb f0                  jmp 0x3000
+        let code: &[u8] = match world {
+            World::Paged32 => &[
+                0xa1, 0xfa, 0x0f, 0x40, 0x00, //
+                0xa3, 0xfe, 0x0f, 0x40, 0x00, //
+                0xeb, 0xf4,
+            ],
+            World::Long => &[
+                0x8b, 0x04, 0x25, 0xfa, 0x0f, 0x40, 0x00, //
+                0x89, 0x04, 0x25, 0xfe, 0x0f, 0x40, 0x00, //
+                0xeb, 0xf0,
+            ],
+        };
+        let jump = X86_CODE + code.len() as u64 - 2;
+        x86_enter(&mut gdb, &cpu, world, code);
+        let value = [0xd1, 0xd2, 0xd3, 0xd4];
+        gdb.target
+            .write_physical(0, PHYS + 0xffa, &value)
+            .expect("the page is RAM");
+
+        // A range over the boundary.
+        assert_eq!(gdb.ask("Z2,400fff,2"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:400fff;");
+        assert_eq!(gdb.pc(0), jump, "past the store");
+        assert_eq!(physical(&gdb, PHYS + 0xffe, 2), value[..2]);
+        assert_eq!(physical(&gdb, PHYS_NEXT, 2), value[2..]);
+        assert_eq!(gdb.ask("m400ffe,4"), "d1d2d3d4");
+        assert_eq!(gdb.ask("z2,400fff,2"), "OK");
+        // A range wholly in the second page, which the store begins below.
+        assert_eq!(gdb.ask("Z2,401000,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:401000;");
+        assert_eq!(gdb.ask("z2,401000,4"), "OK");
+        // The last byte it writes, and then the first it does not.
+        assert_eq!(gdb.ask("Z4,401001,1"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:401001;");
+        assert_eq!(gdb.pc(0), jump);
+        assert_eq!(gdb.ask("z4,401001,1"), "OK");
+        assert_eq!(gdb.ask("Z4,401002,2"), "OK");
+        gdb.runs_on(8);
+    }
+}
+
+#[test]
+fn an_x86_watchpoint_under_32_bit_paging_is_on_the_linear_address() {
+    let (mut machine, cpu) = x86_with_core("paged32");
+    let mut gdb = x86_session(&mut machine);
+    // 3000  a1 00 00 40 00   mov eax, [0x400000]
+    // 3005  a3 08 00 40 00   mov [0x400008], eax
+    // 300a  eb f4            jmp 0x3000
+    let code = [
+        0xa1, 0x00, 0x00, 0x40, 0x00, //
+        0xa3, 0x08, 0x00, 0x40, 0x00, //
+        0xeb, 0xf4,
+    ];
+    x86_enter(&mut gdb, &cpu, World::Paged32, &code);
+    gdb.target
+        .write_physical(0, PHYS, &[0x78, 0x56, 0x34, 0x12])
+        .expect("the page is RAM");
+    assert_eq!(gdb.target.translate(0, X86_VIRT + 8).ok(), Some(PHYS + 8));
+
+    assert_eq!(gdb.ask("Z2,400008,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:400008;");
+    assert_eq!(gdb.pc(0), X86_CODE + 0x0a, "past the store");
+    assert_eq!(physical(&gdb, PHYS + 8, 4), [0x78, 0x56, 0x34, 0x12]);
+    assert_eq!(gdb.ask("m400008,4"), "78563412");
+    assert_eq!(gdb.ask("z2,400008,4"), "OK");
+    assert_eq!(gdb.ask("Z3,400000,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:400000;");
+    assert_eq!(gdb.pc(0), X86_CODE + 5, "past the load");
+    assert_eq!(gdb.ask("z3,400000,4"), "OK");
+    assert_eq!(gdb.ask("Z4,5000,10"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn an_x86_watchpoint_through_fs_and_gs_is_on_the_linear_address() {
+    let (mut machine, cpu) = x86_with_core("fsgs");
+    let mut gdb = x86_session(&mut machine);
+    // 3000  65 48 8b 04 25 10 00 00 00   mov rax, gs:[0x10]
+    // 3009  64 48 89 04 25 18 00 00 00   mov fs:[0x18], rax
+    // 3012  eb ec                        jmp 0x3000
+    let code = [
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00, //
+        0x64, 0x48, 0x89, 0x04, 0x25, 0x18, 0x00, 0x00, 0x00, //
+        0xeb, 0xec,
+    ];
+    x86_enter(&mut gdb, &cpu, World::Long, &code);
+    // In 64-bit mode `FS` and `GS` are the two segments whose base is not
+    // zero (Intel SDM volume 3, §3.4.4): `GS` at the second mapped page and
+    // `FS` at the first.
+    let mut sys = cpu.sys();
+    for (index, base) in [
+        (rsemu_cpu_x86::isa::seg::FS, X86_VIRT),
+        (rsemu_cpu_x86::isa::seg::GS, X86_VIRT + 0x1000),
+    ] {
+        sys.segs[usize::from(index)].base = base;
+    }
+    sys.fs_base = X86_VIRT;
+    sys.gs_base = X86_VIRT + 0x1000;
+    cpu.set_sys(sys);
+    let value = 0x0bad_cafe_f00d_d00du64.to_le_bytes();
+    gdb.target
+        .write_physical(0, PHYS_NEXT + 0x10, &value)
+        .expect("the page is RAM");
+
+    // The store is to `FS` base + 0x18, and that sum is what is watched.
+    assert_eq!(gdb.ask("Z2,400018,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:400018;");
+    assert_eq!(gdb.pc(0), X86_CODE + 0x12, "past the store");
+    assert_eq!(physical(&gdb, PHYS + 0x18, 8), value);
+    assert_eq!(gdb.ask("z2,400018,8"), "OK");
+    // The load is from `GS` base + 0x10.
+    assert_eq!(gdb.ask("Z3,401010,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:401010;");
+    assert_eq!(gdb.pc(0), X86_CODE + 9, "past the load");
+    assert_eq!(gdb.ask("z3,401010,8"), "OK");
+    // The offsets the instructions name are addresses too, in the low
+    // megabytes, and nothing touches them.
+    assert_eq!(gdb.ask("Z4,10,10"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn one_x86_instruction_that_hits_two_watchpoints_is_two_stops() {
+    let mut machine = x86("movs");
+    let mut gdb = x86_session(&mut machine);
+    // A string move loads from `DS:SI` and stores to `ES:DI`:
+    //
+    //   1000  be 00 20   mov si, 0x2000
+    //   1003  bf 02 20   mov di, 0x2002
+    //   1006  a5         movsw
+    //   1007  eb f7      jmp 0x1000
+    gdb.poke(
+        X86_ENTRY,
+        &[0xbe, 0x00, 0x20, 0xbf, 0x02, 0x20, 0xa5, 0xeb, 0xf7],
+    );
+    gdb.poke(0x2000, &[0x34, 0x12]);
+    let after = X86_ENTRY + 7;
+
+    // A read watchpoint on its source and a write watchpoint on its
+    // destination: the load first, as the instruction makes it, and the
+    // store at the next resume with nothing run in between.
+    assert_eq!(gdb.ask("Z2,2002,2"), "OK");
+    assert_eq!(gdb.ask("Z3,2000,2"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;");
+        let here = place(&gdb);
+        assert_eq!(here.1, [after], "the whole instruction is complete");
+        assert_eq!(gdb.peek(0x2002, 2), [0x34, 0x12]);
+        assert_eq!(gdb.cont(), "T05thread:1;watch:2002;");
+        assert_eq!(place(&gdb), here);
+    }
+    // The write watchpoint removed while its stop is queued: the stop is
+    // not reported, and the next one is the next trip's load.
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;");
+    let here = place(&gdb);
+    assert_eq!(gdb.ask("z2,2002,2"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;");
+    assert!(place(&gdb).0 > here.0, "the machine ran");
+    // …and one put back before the resume is reported after all.
+    assert_eq!(gdb.ask("Z2,2002,2"), "OK");
+    assert_eq!(gdb.ask("z2,2002,2"), "OK");
+    assert_eq!(gdb.ask("Z2,2002,2"), "OK");
+    let here = place(&gdb);
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;");
+    assert!(place(&gdb).0 > here.0);
+    assert_eq!(gdb.cont(), "T05thread:1;watch:2002;");
+
+    // The same by single steps: the step that runs the move reports the
+    // load, and the next step reports the store instead of stepping.
+    let mut steps = 0;
+    while gdb.ask("s") != "T05thread:1;rwatch:2000;" {
+        steps += 1;
+        assert!(steps < 8, "the move never came");
+    }
+    assert_eq!(gdb.ask("s"), "T05thread:1;watch:2002;");
+    assert_eq!(gdb.pc(0), after);
+    assert_eq!(gdb.ask("s"), "T05thread:1;", "and now the jump");
+    assert_eq!(gdb.pc(0), X86_ENTRY);
+    assert_eq!(gdb.ask("z2,2002,2"), "OK");
+    assert_eq!(gdb.ask("z3,2000,2"), "OK");
+
+    // One access watchpoint over both words is one watchpoint, and both
+    // halves of the instruction are one stop for it.
+    assert_eq!(gdb.ask("Z4,2000,4"), "OK");
+    let mut last = place(&gdb).0;
+    for _ in 0..3 {
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:2000;");
+        assert_eq!(gdb.pc(0), after);
+        let now = place(&gdb).0;
+        assert!(now > last, "each stop is a new trip round the loop");
+        last = now;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A core that reports nothing
 // ---------------------------------------------------------------------------
 

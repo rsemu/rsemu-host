@@ -80,18 +80,60 @@
 //!   the same page reached through a second mapping is not watched, where a
 //!   polled one reads through the mapping it was given and sees the bytes
 //!   change. On x86 with a segment whose base is not zero the linear address
-//!   is the one to give, as it is for `m`. On AArch64 with top-byte-ignore on,
-//!   the reported address keeps the pointer's tag byte, so a watchpoint set
-//!   on the untagged address is not hit through a tagged pointer.
-//! * **The program counter is past the instruction.** The core stops when the
-//!   instruction that made the access is complete — the store is in memory,
-//!   the load in its register — and nothing after it has run. The protocol's
-//!   documentation gives a watchpoint stop a data address and says nothing of
-//!   the program counter; this is the convention of hardware that reports a
-//!   data breakpoint as a trap, which x86 is. AArch64 hardware reports a
-//!   watchpoint *before* the instruction, and a client that assumes so will
-//!   step once more before it looks. Rewinding instead would run the
-//!   instruction twice.
+//!   is the one to give, as it is for `m`. On AArch64 the top byte of the
+//!   address is not compared, as hardware does not compare it (Arm ARM, DDI
+//!   0487, D2.10): with top-byte-ignore on the core reports an access at the
+//!   pointer's address, tag and all, and a watchpoint set on the untagged
+//!   address — the one a client has — is hit through a tagged pointer. The
+//!   stop reply names the address with the top byte the `Z` packet had.
+//! * **It is the memory's, not a thread's.** A `Z` packet's address is read
+//!   through the selected thread, but the watchpoint is one per range and
+//!   kind in that thread's *address space*: `z` removes it whichever thread
+//!   of that space is selected by then, which after a stop is the thread
+//!   that stopped.
+//! * **The program counter is past the instruction**, on every architecture.
+//!   The core stops when the instruction that made the access is complete —
+//!   the store is in memory, the load in its register — and nothing after it
+//!   has run. The protocol's documentation gives a watchpoint stop a data
+//!   address and says nothing of the program counter (GDB manual, "Stop
+//!   Reply Packets"), so what a client expects is its architecture's
+//!   convention. On x86 a data breakpoint is a trap, taken after the
+//!   instruction (Intel SDM volume 3, §18.2.4), and this is that. On AArch64
+//!   a watchpoint exception is taken *before* the instruction completes,
+//!   with the preferred return address the instruction's own (Arm ARM
+//!   D2.10), so a client that assumes so steps the *next* instruction before
+//!   it compares values: the old and new values it prints are right unless
+//!   that next instruction writes the same bytes, and the location it shows
+//!   is one instruction late.
+//!
+//!   That cannot be put right here. The access observer is told of an access
+//!   once it has happened and cannot stop the instruction short
+//!   ([`rsemu_core::exec::observe`], "The contract a core keeps", and
+//!   [`Verdict::Stop`](rsemu_core::exec::observe::Verdict::Stop): "not undone
+//!   and not cut short"), and the two things a stub could do alone are both
+//!   wrong: writing the instruction's address back into the program counter
+//!   runs the instruction a second time on resume — a second store to a
+//!   device register, a second post-indexed increment of the base register
+//!   — and reporting that address without writing it would be a register
+//!   file that is not the machine's. What it takes is a core that asks
+//!   *before* the access and leaves with the instruction not executed: see
+//!   "What is not here".
+//! * **Several stops at once are reported one at a time.** A stop reply
+//!   carries one thread and one reason, and with every thread stopped
+//!   together a resume is answered by one reply ("Stop Reply Packets";
+//!   `vCont`). When two CPUs make watched accesses in one tick, or one
+//!   instruction touches two watchpoints, or a breakpoint is reached in the
+//!   tick of a watchpoint, the first is reported and the rest are kept: the
+//!   next `c`, `s` or `vCont` is answered with the next of them and the
+//!   machine does not run. The order is fixed — watched accesses by thread
+//!   number and then in program order, breakpoints by thread number, polled
+//!   watchpoints in the order they were set — and a `s` reports the stepped
+//!   thread's own stop first. One kept for a watchpoint or breakpoint that
+//!   has been removed, and not put back, by the time of that resume is
+//!   dropped. `?` repeats the last stop reported and does not take one from
+//!   the queue: the manual has `?` answered with every stopped thread in
+//!   turn only in non-stop mode, which this stub does not offer.
+//!   [`MachineTarget`] has the details.
 //! * **Speed.** With only observed watchpoints armed, a machine with one CPU
 //!   runs in whole slices and the run returns on the instruction; a
 //!   translating engine interprets while it is watched. With several CPUs, or
@@ -131,6 +173,16 @@
 //!   and `Z4` need to observe a guest *read*, which only the core making it
 //!   can. Where it cannot they are refused, not faked — see "Watchpoints"
 //!   above.
+//! * **A watchpoint that stops before the access.** What AArch64's
+//!   convention wants (see "Watchpoints") and the observer cannot give. The
+//!   missing piece is in `rsemu-core` and the cores: a way for a watch to
+//!   ask that an access its [`WatchSet`](rsemu_core::exec::observe::WatchSet)
+//!   covers be refused *before* it is made — the core leaving with
+//!   [`ExitReason::WATCH`](rsemu_core::exec::ExitReason::WATCH), the program
+//!   counter still on the instruction and no register or memory changed, as
+//!   it leaves for a data abort it does not deliver — and a way to let that
+//!   one instruction through on the next run, which is how a client steps
+//!   off it.
 //! * **A register view on `Device`.** There is no route from a `dyn Device` to a
 //!   concrete CPU, so registers are read and written through the device's
 //!   snapshot chunk with a per-class byte map. See [`rsemu_core::debug`].

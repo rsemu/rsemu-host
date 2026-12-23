@@ -1506,6 +1506,12 @@ impl<'a> MachineTarget<'a> {
                 .all(|peer| self.observable(peer).contains(kind.accesses()))
     }
 
+    /// Whether two observed watchpoints are the same one: the same range and
+    /// kind in the same address space.
+    fn same_watch(&self, a: &Observed, b: &Observed) -> bool {
+        a.kind == b.kind && a.addr == b.addr && a.len == b.len && self.shares_space(a.cpu, b.cpu)
+    }
+
     /// Give every CPU the watch its observed watchpoints add up to.
     ///
     /// Called only when the list changed: attaching throws a translating
@@ -2140,7 +2146,11 @@ impl DebugTarget for MachineTarget<'_> {
                 addr,
                 len,
             };
-            if self.observed.contains(&watch) {
+            // One watchpoint per range and kind in an address space,
+            // whichever of its threads the client had selected: it is the
+            // memory that is watched, and the `z` that takes it out may
+            // come with another thread selected.
+            if self.observed.iter().any(|w| self.same_watch(w, &watch)) {
                 return Ok(());
             }
             self.observed.push(watch);
@@ -2172,9 +2182,18 @@ impl DebugTarget for MachineTarget<'_> {
             addr,
             len,
         };
-        let before = self.observed.len();
-        self.observed.retain(|w| *w != watch);
-        if self.observed.len() != before {
+        // Whichever thread of that address space it was set with: a client
+        // removes a watchpoint with the thread selected that last stopped,
+        // which need not be the one selected when it was inserted.
+        let kept: Vec<Observed> = self
+            .observed
+            .iter()
+            .copied()
+            .filter(|w| !self.same_watch(w, &watch))
+            .collect();
+        let removed = kept.len() != self.observed.len();
+        self.observed = kept;
+        if removed {
             // A stop already queued for it stays queued: the client may be
             // about to put the watchpoint back, and `still_owed` is asked
             // when it resumes. Nothing new can be: every run is followed by
@@ -2231,8 +2250,19 @@ impl DebugTarget for MachineTarget<'_> {
     }
 
     fn remove_watchpoint(&mut self, cpu: usize, addr: u64, len: u64) -> TargetResult<()> {
-        self.watchpoints
-            .retain(|w| !(w.cpu == cpu && w.addr == addr && w.len == len));
+        // For any thread of the address space it was set in, as an observed
+        // one is removed.
+        let kept: Vec<usize> = (0..self.watchpoints.len())
+            .filter(|&i| {
+                let w = &self.watchpoints[i];
+                !(self.shares_space(w.cpu, cpu) && w.addr == addr && w.len == len)
+            })
+            .collect();
+        let mut index = 0;
+        self.watchpoints.retain(|_| {
+            index += 1;
+            kept.contains(&(index - 1))
+        });
         Ok(())
     }
 
