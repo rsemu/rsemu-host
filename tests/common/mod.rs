@@ -122,6 +122,7 @@ pub mod host {
                 &rsemu_cpu_mos6502::gdb::MOS6502,
                 &rsemu_cpu_riscv::gdb::RISCV,
                 &rsemu_cpu_arm::gdb::V7M,
+                &rsemu_cpu_arm::gdb::ARM,
                 &rsemu_cpu_arm::gdb::A64,
                 &rsemu_cpu_x86::gdb::I386,
                 &rsemu_cpu_x86::gdb::AMD64,

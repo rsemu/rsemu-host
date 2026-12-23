@@ -11,6 +11,11 @@
 //!   them the armed ranges and each stops itself. Everything a poll cannot
 //!   do is asserted here: a store of the value already in memory stops, a
 //!   load stops, and an access watchpoint says `awatch` for both;
+//! * the **M-profile** core and the **AArch32 A-profile** core do the same
+//!   from `rsemu-cpu-arm` 0.4.18. What is theirs alone is asserted too: one
+//!   word of a `PUSH` or `STM`, the frame an exception pushes, a variable
+//!   reached through its bit-band alias, ARM and Thumb state with the MMU
+//!   off and on, and a program counter with no Thumb bit in it;
 //! * a **6502** reports nothing, so `Z2` is still a poll that sees a byte
 //!   change and `Z3`/`Z4` still get the empty reply.
 //!
@@ -20,8 +25,9 @@
 //!
 //! Machine code below is assembled by hand: A64 from the Arm ARM (DDI
 //! 0487), C6.2 — `MOVZ`, `LDR`/`STR` (immediate, unsigned offset) and `B` —
-//! x86 from the Intel SDM volume 2's opcode tables, and the 6502's from its
-//! datasheet. No assembler runs in `cargo test`, and no emulator of any
+//! Thumb for the M profile from the ARMv7-M ARM (DDI 0403E.b) and A32 and
+//! Thumb for the A profile from the ARMv7-A ARM (DDI 0406C), x86 from the
+//! Intel SDM volume 2's opcode tables, and the 6502's from its datasheet. No assembler runs in `cargo test`, and no emulator of any
 //! licence was consulted.
 
 #![cfg(feature = "gdb")]
@@ -1415,6 +1421,894 @@ fn one_x86_instruction_that_hits_two_watchpoints_is_two_stops() {
         assert!(now > last, "each stop is a new trip round the loop");
         last = now;
     }
+}
+
+// ---------------------------------------------------------------------------
+// The M profile
+// ---------------------------------------------------------------------------
+
+/// A Cortex-M with RAM at zero — the vector table and the code, writable
+/// from the debugger — and RAM at `0x20000000`, the bit-band region.
+/// `PART` and `EXTRA` are the test's to fill in.
+const M_BOARD: &str = r#"
+machine "gdb-watch-m" {
+  osc hclk = 168000000 Hz
+  space mem { width = 32 }
+  object cpu "cpu.arm.v7m" {
+    clock  = hclk
+    space  = mem
+    PART
+  }
+  object code "ram" { size = 64K }
+  object sram "ram" { size = 64K }
+  map mem 0x00000000 size 64K = code
+  map mem 0x20000000 size 64K = sram
+  EXTRA
+}
+"#;
+
+/// Where the M-profile programs are, where their one handler is, the stack
+/// they start with, and the data they work on.
+const M_CODE: u64 = 0x1000;
+const M_HANDLER: u64 = 0x2000;
+const M_STACK: u32 = 0x2000_0100;
+const M_DATA: u32 = 0x2000_0000;
+
+/// Build an M-profile board, keeping the core.
+fn arm_m(part: &str, extra: &str, tag: &str) -> (Machine, Arc<rsemu_cpu_arm::v7m::ArmV7m>) {
+    use rsemu_cpu_arm::v7m::ArmV7m;
+
+    let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
+    let kept = Arc::clone(&cores);
+    let mut bindings = catalog::bindings().expect("this build's bindings");
+    bindings.replace("cpu.arm.v7m", move |props| {
+        let cpu = Arc::new(ArmV7m::from_props(props)?);
+        kept.push(&cpu);
+        Ok(cpu)
+    });
+    let options = BuildOptions::new()
+        .with_classes(catalog::classes())
+        .with_bindings(bindings);
+    let registry = catalog::registry().expect("a registry");
+    let source = M_BOARD.replace("PART", part).replace("EXTRA", extra);
+    let machine = build(&format!("gdb-watch-m.{tag}"), &source, &registry, &options)
+        .unwrap_or_else(|e| panic!("the M-profile fixture does not realize: {e}"));
+    let cpu = cores.last().expect("the binding captured the core");
+    (machine, cpu)
+}
+
+fn halfwords(code: &[u16]) -> Vec<u8> {
+    code.iter().flat_map(|half| half.to_le_bytes()).collect()
+}
+
+/// An M-profile core that has taken its reset and stands on `code` at
+/// [`M_CODE`], with `bx lr` at [`M_HANDLER`] and `vectors` — exception
+/// number and handler — in the table beside the two reset reads.
+///
+/// Booted through the vector table, as the silicon does it (DDI 0403E.b
+/// B1.5.5) and as `tests/gdb_v7m.rs` says why: a freshly built machine has a
+/// reset pending, and it overwrites `sp` and `pc`.
+fn m_session<'m>(machine: &'m mut Machine, code: &[u16], vectors: &[usize]) -> Session<'m> {
+    let mut gdb = Session::new(machine);
+    gdb.poke(0, &M_STACK.to_le_bytes());
+    gdb.poke(4, &(M_CODE as u32 | 1).to_le_bytes());
+    for vector in vectors {
+        gdb.poke(*vector as u64 * 4, &(M_HANDLER as u32 | 1).to_le_bytes());
+    }
+    gdb.poke(M_CODE, &halfwords(code));
+    // `bx lr` (A7.7.20): an exception return when `lr` is `EXC_RETURN`.
+    gdb.poke(M_HANDLER, &halfwords(&[0x4770]));
+    for _ in 0..4 {
+        if gdb.pc(0) == M_CODE {
+            return gdb;
+        }
+        assert_eq!(gdb.ask("s"), "T05thread:1;");
+    }
+    panic!("the core never reached its code; it is at {:#x}", gdb.pc(0));
+}
+
+/// The M-profile twin of [`A64_LOOP`]: a load of the word at `r0` and a store
+/// of it four bytes on, for ever (DDI 0403E.b A7.7.43 `LDR`, A7.7.161 `STR`,
+/// A7.7.12 `B`, encodings T1, T1 and T2).
+///
+/// ```text
+///   1000  6801  ldr r1, [r0]
+///   1002  6041  str r1, [r0, #4]
+///   1004  e7fc  b   0x1000
+/// ```
+const M_LOOP: [u16; 3] = [0x6801, 0x6041, 0xe7fc];
+
+#[test]
+fn a_cortex_m_core_serves_write_read_and_access_watchpoints() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "kinds");
+    assert_eq!(observable(&machine), vec![AccessKinds::ALL]);
+    let mut gdb = m_session(&mut machine, &M_LOOP, &[]);
+    core.set_reg(0, M_DATA);
+
+    // `Z2`: the store writes the zero that is already there, and stops.
+    assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+    for round in 0..3 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;", "round {round}");
+        // The program counter is the next instruction's address, with no
+        // Thumb bit in it: the bit is `xPSR.T` and not part of `pc`.
+        assert_eq!(gdb.pc(0), M_CODE + 4, "past the store");
+        assert_eq!(u64::from(core.pc()), M_CODE + 4);
+        assert_eq!(gdb.peek(0x2000_0004, 4), [0u8; 4]);
+        assert_eq!(gdb.ask("?"), "T05thread:1;watch:20000004;");
+    }
+    assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+    gdb.runs_on(8);
+
+    // `Z3`: the load, and only the load.
+    assert_eq!(gdb.ask("Z3,20000000,4"), "OK");
+    assert_eq!(gdb.ask("Z3,20000004,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000000;");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "past the load");
+    }
+    assert_eq!(gdb.ask("z3,20000000,4"), "OK");
+    assert_eq!(gdb.ask("z3,20000004,4"), "OK");
+    // And a write watchpoint on the word it only loads is not hit.
+    assert_eq!(gdb.ask("Z2,20000000,4"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("z2,20000000,4"), "OK");
+
+    // `Z4` over both words: the load and the store, turn about.
+    assert_eq!(gdb.ask("Z4,20000000,8"), "OK");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push((gdb.cont(), gdb.pc(0)));
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert_eq!(seen[..2], seen[2..]);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        vec![
+            (String::from("T05thread:1;awatch:20000000;"), M_CODE + 2),
+            (String::from("T05thread:1;awatch:20000004;"), M_CODE + 4),
+        ]
+    );
+    assert_eq!(gdb.ask("z4,20000000,8"), "OK");
+
+    // One byte of the stored word is told as the byte that was asked about.
+    assert_eq!(gdb.ask("Z2,20000006,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000006;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.ask("z2,20000006,1"), "OK");
+
+    // By single steps from that stop, which is what a client whose
+    // architecture expects a watchpoint to be reported before the access
+    // does next: one instruction a step, the step that makes an access says
+    // so, and the branch says nothing.
+    assert_eq!(gdb.ask("Z4,20000000,8"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the branch");
+        assert_eq!(gdb.pc(0), M_CODE);
+        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:20000000;");
+        assert_eq!(gdb.pc(0), M_CODE + 2);
+        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:20000004;");
+        assert_eq!(gdb.pc(0), M_CODE + 4);
+    }
+    assert_eq!(gdb.ask("z4,20000000,8"), "OK");
+    // A breakpoint beside a watchpoint: an address with no Thumb bit, and
+    // each stop its own.
+    assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+    assert_eq!(gdb.ask("Z1,1002,2"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;");
+    assert_eq!(gdb.pc(0), M_CODE + 2, "the breakpoint on the store");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.ask("z1,1002,2"), "OK");
+    assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+
+    // The byte after the stored word is nobody's, and with everything
+    // removed nothing is attached.
+    assert_eq!(gdb.ask("Z4,20000008,4"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("z4,20000008,4"), "OK");
+    gdb.runs_on(8);
+    assert!(gdb.target.machine_mut().take_access_stops().is_empty());
+}
+
+#[test]
+fn an_armv6m_and_an_armv8m_part_are_observed_as_a_cortex_m4_is() {
+    // One class, three architectures: the watch is the M-profile core's,
+    // whichever part it is built as. Neither of these has bit-banding.
+    for part in ["cortex-m0", "cortex-m33"] {
+        let (mut machine, _core) = arm_m(&format!("part = \"{part}\""), "", part);
+        assert_eq!(observable(&machine), vec![AccessKinds::ALL], "{part}");
+        let mut gdb = m_session(&mut machine, &M_LOOP, &[]);
+        assert_eq!(gdb.ask(&format!("P0={:08x}", M_DATA.swap_bytes())), "OK");
+
+        assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE + 4, "{part}");
+        assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+        assert_eq!(gdb.ask("Z3,20000000,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000000;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "{part}");
+        assert_eq!(gdb.ask("z3,20000000,4"), "OK");
+        assert_eq!(gdb.ask("Z4,20000002,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:20000004;", "{part}");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:20000002;", "{part}");
+        assert_eq!(gdb.ask("z4,20000002,4"), "OK");
+        gdb.runs_on(4);
+    }
+}
+
+#[test]
+fn a_step_after_a_free_run_is_one_instruction() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "step-after-run");
+    let mut gdb = m_session(&mut machine, &M_LOOP, &[]);
+    core.set_reg(0, M_DATA);
+    let next = |pc: u64| if pc == M_CODE + 4 { M_CODE } else { pc + 2 };
+
+    // Stepping takes the session off the scheduler's quantum grid by a few
+    // cycles. A free run from there used to end with the core that many
+    // cycles behind virtual time, and the step after it — one tick — ran
+    // them all: several instructions, by however long had been stepped.
+    for stepped in [5, 40] {
+        for _ in 0..stepped {
+            assert_eq!(gdb.ask("s"), "T05thread:1;");
+        }
+        gdb.runs_on(2);
+        for _ in 0..7 {
+            let (pc, cycles) = (gdb.pc(0), core.cycles());
+            assert_eq!(gdb.ask("s"), "T05thread:1;");
+            assert_eq!(gdb.pc(0), next(pc), "after {stepped} steps and a run");
+            assert!(core.cycles() - cycles <= 3, "one instruction's cycles");
+        }
+    }
+    // The same with a watchpoint armed for the run, which is the run that
+    // returns on the instruction: the step after its stop is the branch.
+    assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
+    assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+    for _ in 0..7 {
+        let pc = gdb.pc(0);
+        assert_eq!(gdb.ask("s"), "T05thread:1;");
+        assert_eq!(gdb.pc(0), next(pc));
+    }
+}
+
+#[test]
+fn a_cortex_m_watchpoint_is_hit_by_one_word_of_a_push_and_of_a_store_multiple() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "multi");
+    // DDI 0403E.b A7.7.101 `PUSH`, A7.7.99 `POP`, A7.7.159 `STM` and A7.7.174
+    // `SUB` (immediate, T2):
+    //
+    //   1000  b406  push  {r1, r2}        ; r1 to 0x200000f8, r2 to 0x200000fc
+    //   1002  bc06  pop   {r1, r2}
+    //   1004  c006  stmia r0!, {r1, r2}   ; r1 to 0x20000010, r2 to 0x20000014
+    //   1006  3808  subs  r0, #8
+    //   1008  e7fa  b     0x1000
+    let mut gdb = m_session(&mut machine, &[0xb406, 0xbc06, 0xc006, 0x3808, 0xe7fa], &[]);
+    core.set_reg(0, M_DATA + 0x10);
+    core.set_reg(1, 0x1111_1111);
+    core.set_reg(2, 0x2222_2222);
+    assert_eq!(core.reg(13), M_STACK);
+
+    // The second word a `PUSH` writes, and not the first.
+    assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000fc;");
+        // The whole instruction is complete: both words are on the stack.
+        assert_eq!(gdb.pc(0), M_CODE + 2);
+        assert_eq!(core.reg(13), M_STACK - 8);
+        assert_eq!(gdb.ask("m200000f8,8"), "1111111122222222");
+    }
+    assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
+    // The first word the `POP` reads.
+    assert_eq!(gdb.ask("Z3,200000f8,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:200000f8;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.ask("z3,200000f8,4"), "OK");
+    // The second word of the `STM`, and then one byte of it.
+    assert_eq!(gdb.ask("Z2,20000014,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000014;");
+    assert_eq!(gdb.pc(0), M_CODE + 6);
+    assert_eq!(gdb.ask("m20000010,8"), "1111111122222222");
+    assert_eq!(gdb.ask("z2,20000014,4"), "OK");
+    assert_eq!(gdb.ask("Z2,20000016,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000016;");
+    assert_eq!(gdb.ask("z2,20000016,1"), "OK");
+    // The words either side of each are not written.
+    assert_eq!(gdb.ask("Z4,200000f0,8"), "OK");
+    assert_eq!(gdb.ask("Z4,2000000c,4"), "OK");
+    assert_eq!(gdb.ask("Z4,20000018,4"), "OK");
+    gdb.runs_on(8);
+    for range in ["200000f0,8", "2000000c,4", "20000018,4"] {
+        assert_eq!(gdb.ask(&format!("z4,{range}")), "OK");
+    }
+
+    // One watchpoint over both words of the push: its two stores are one
+    // stop, and the pop's two loads are the next.
+    assert_eq!(gdb.ask("Z4,200000f8,8"), "OK");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:200000f8;");
+        seen.push(gdb.pc(0));
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert_eq!(seen[..2], seen[2..]);
+    seen.sort_unstable();
+    assert_eq!(seen, [M_CODE + 2, M_CODE + 2, M_CODE + 4, M_CODE + 4]);
+}
+
+#[test]
+fn a_cortex_m_watchpoint_is_hit_by_the_frame_an_exception_pushes() {
+    // An exception entry pushes eight words below the stack pointer — `r0`
+    // to `r3`, `r12`, `lr`, the return address and `xPSR` (DDI 0403E.b
+    // B1.5.6) — so with `sp` at 0x20000100 the frame is 0x200000e0 to
+    // 0x200000ff and the return address is the word at 0x200000f8.
+    //
+    //   1000  df01  svc #1        ; A7.7.175
+    //   1002  e7fd  b   0x1000
+    //   2000  4770  bx  lr
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "svc");
+    let mut gdb = m_session(&mut machine, &[0xdf01, 0xe7fd], &[11]);
+
+    assert_eq!(gdb.ask("Z2,200000f8,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;");
+        // The instruction that made the access is the `svc`, and it is
+        // complete: the exception is taken and the handler is next.
+        assert_eq!(gdb.pc(0), M_HANDLER);
+        assert_eq!(u64::from(core.pc()), M_HANDLER);
+        assert_eq!(core.reg(13), M_STACK - 32);
+        assert_eq!(gdb.ask("m200000f8,4"), "02100000", "the return address");
+    }
+    assert_eq!(gdb.ask("z2,200000f8,4"), "OK");
+    // The return pops the frame, which is a load of every word of it.
+    assert_eq!(gdb.ask("Z3,200000f8,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:200000f8;");
+    assert_eq!(gdb.pc(0), M_CODE + 2, "back where the frame said");
+    assert_eq!(core.reg(13), M_STACK);
+    assert_eq!(gdb.ask("z3,200000f8,4"), "OK");
+    // A watchpoint over the whole frame is one stop for the entry and one
+    // for the return, not eight of each.
+    assert_eq!(gdb.ask("Z4,200000e0,20"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
+    assert_eq!(gdb.pc(0), M_HANDLER);
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.ask("z4,200000e0,20"), "OK");
+    // The word below the frame is not part of it.
+    assert_eq!(gdb.ask("Z4,200000dc,4"), "OK");
+    gdb.runs_on(8);
+}
+
+#[test]
+fn a_cortex_m_watchpoint_is_hit_by_the_frame_of_an_interrupt() {
+    // The same frame, pushed between two instructions rather than by one:
+    // the program enables IRQ0 (`NVIC_ISER0`, DDI 0403E.b B3.4.4) and then
+    // sets it pending (`NVIC_ISPR0`, B3.4.6) each time round.
+    //
+    //   1000  6001  str r1, [r0]    ; r0 = 0xe000e100, r1 = 1
+    //   1002  6011  str r1, [r2]    ; r2 = 0xe000e200
+    //   1004  bf00  nop
+    //   1006  e7fc  b   0x1002
+    //   2000  4770  bx  lr
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "irq");
+    let mut gdb = m_session(&mut machine, &[0x6001, 0x6011, 0xbf00, 0xe7fc], &[16]);
+    core.set_reg(0, 0xe000_e100);
+    core.set_reg(1, 1);
+    core.set_reg(2, 0xe000_e200);
+
+    assert_eq!(gdb.ask("Z2,200000f8,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;");
+        // Stopped with the exception taken and nothing of the handler run.
+        assert_eq!(gdb.pc(0), M_HANDLER);
+        assert_eq!(core.reg(13), M_STACK - 32);
+        // The frame's return address is in the loop, past the store that
+        // made the interrupt pending.
+        let back = u32::from_le_bytes(gdb.peek(0x2000_00f8, 4).try_into().expect("four"));
+        assert!(
+            (M_CODE as u32 + 4..=M_CODE as u32 + 6).contains(&back),
+            "{back:#x}"
+        );
+    }
+    assert_eq!(gdb.ask("z2,200000f8,4"), "OK");
+    // The stores to the System Control Space are accesses like any other.
+    assert_eq!(gdb.ask("Z2,e000e200,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:e000e200;");
+    assert_eq!(gdb.ask("z2,e000e200,4"), "OK");
+    gdb.runs_on(8);
+}
+
+/// What the bit-band tests run: a store to the word at `r0` and a load of
+/// it.
+///
+/// ```text
+///   1000  6001  str r1, [r0]
+///   1002  6802  ldr r2, [r0]
+///   1004  e7fc  b   0x1000
+/// ```
+const M_ALIAS: [u16; 3] = [0x6001, 0x6802, 0xe7fc];
+/// The alias word of bit 3 of the byte at `0x20000021`: `0x22000000 +
+/// 0x21 * 32 + 3 * 4` (DDI 0403E.b B3.1; Cortex-M4 TRM, "Bit-banding").
+const M_ALIAS_WORD: u32 = 0x2200_042c;
+
+#[test]
+fn a_watchpoint_on_a_variable_is_hit_through_its_bit_band_alias() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "bitband");
+    let mut gdb = m_session(&mut machine, &M_ALIAS, &[]);
+    core.set_reg(0, M_ALIAS_WORD);
+    core.set_reg(1, 1);
+
+    // `watch var`, where `var` is the word at 0x20000020 and the firmware
+    // sets a bit of it through the alias. The core reports the access at
+    // the alias; the client is told the byte of its variable that holds
+    // the bit.
+    assert_eq!(gdb.ask("Z2,20000020,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:20000021;");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "past the store");
+        assert_eq!(
+            gdb.ask("m20000020,4"),
+            "00080000",
+            "bit 3 of the second byte"
+        );
+    }
+    assert_eq!(gdb.ask("z2,20000020,4"), "OK");
+    gdb.runs_on(8);
+
+    // The load through the alias is a read of that byte, and the store is
+    // not one — though the core reads the word to make it.
+    assert_eq!(gdb.ask("Z3,20000021,1"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000021;");
+        assert_eq!(gdb.pc(0), M_CODE + 4, "past the load");
+        assert_eq!(core.reg(2), 1, "the bit, and nothing else");
+    }
+    assert_eq!(gdb.ask("z3,20000021,1"), "OK");
+    // Both, under `Z4`.
+    assert_eq!(gdb.ask("Z4,20000020,4"), "OK");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:20000021;");
+        seen.push(gdb.pc(0));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [M_CODE + 2, M_CODE + 2, M_CODE + 4, M_CODE + 4]);
+    assert_eq!(gdb.ask("z4,20000020,4"), "OK");
+
+    // Byte-exact: the other three bytes of the word the core rewrote are
+    // written back as they were, and a watchpoint on one of them is not hit.
+    assert_eq!(gdb.ask("Z4,20000020,1"), "OK");
+    assert_eq!(gdb.ask("Z4,20000022,2"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("z4,20000020,1"), "OK");
+    assert_eq!(gdb.ask("z4,20000022,2"), "OK");
+
+    // A watchpoint on the alias address itself is on the address the
+    // program used, and reported there.
+    assert_eq!(gdb.ask("Z2,2200042c,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:2200042c;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.ask("z2,2200042c,4"), "OK");
+    // The alias word of a different bit of the same byte is another word.
+    assert_eq!(gdb.ask("Z4,22000430,4"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("z4,22000430,4"), "OK");
+    assert!(gdb.target.machine_mut().take_access_stops().is_empty());
+}
+
+#[test]
+fn a_watchpoint_set_on_an_alias_is_not_hit_by_an_access_to_the_word_behind_it() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "bitband-direct");
+    let mut gdb = m_session(&mut machine, &M_ALIAS, &[]);
+    // The same program, on the word itself this time.
+    core.set_reg(0, 0x2000_0020);
+    core.set_reg(1, 8);
+
+    for bit in 0..8 {
+        let alias = 0x2200_0000u32 + 0x21 * 32 + bit * 4;
+        assert_eq!(gdb.ask(&format!("Z4,{alias:x},4")), "OK");
+    }
+    gdb.runs_on(8);
+    // The watchpoint on the word is the one that sees it.
+    assert_eq!(gdb.ask("Z2,20000021,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000021;");
+}
+
+#[test]
+fn a_part_without_bit_banding_has_ordinary_memory_where_the_alias_would_be() {
+    // The same part built without the alias windows, on a board with RAM
+    // there: the store is to that RAM and has nothing to do with the word
+    // at 0x20000020. Something mapped over the alias words is how the stub
+    // tells (`rsemu_host::gdb`, "Watchpoints", on bit-banding).
+    let (mut machine, core) = arm_m(
+        "part = \"cortex-m4\"\n    bit-band = false",
+        "object high \"ram\" { size = 64K }\n  map mem 0x22000000 size 64K = high",
+        "no-bitband",
+    );
+    let mut gdb = m_session(&mut machine, &M_ALIAS, &[]);
+    core.set_reg(0, M_ALIAS_WORD);
+    core.set_reg(1, 1);
+
+    assert_eq!(gdb.ask("Z4,20000020,4"), "OK");
+    gdb.runs_on(8);
+    assert_eq!(gdb.ask("m20000020,4"), "00000000");
+    assert_eq!(gdb.ask("m2200042c,4"), "01000000");
+    assert_eq!(gdb.ask("z4,20000020,4"), "OK");
+    assert_eq!(gdb.ask("Z2,2200042c,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:2200042c;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+}
+
+// ---------------------------------------------------------------------------
+// AArch32, A profile
+// ---------------------------------------------------------------------------
+
+/// A clock, four megabytes of RAM and one A-profile core, which resets to
+/// address zero in ARM state. `PART` is the test's.
+const ARM_BOARD: &str = r#"
+machine "gdb-watch-arm" {
+  osc cpu = 100000000 Hz
+  space mem { width = 32 }
+  object cpu0 "cpu.arm" {
+    clock  = cpu
+    space  = mem
+    PART
+  }
+  object dram "ram" { size = 4M }
+  map mem 0x00000000 size 4M = dram
+}
+"#;
+
+/// The two A-profile parts the tests run on: an ARMv5TE with the VMSAv5 MMU
+/// and Thumb, and an ARMv7-A with VMSAv7 and Thumb-2.
+const ARM_PARTS: [&str; 2] = [
+    "cpu = \"arm926ejs\"\n    cp15 = \"arm926ejs\"",
+    "cpu = \"cortex-a9\"",
+];
+
+/// Build an A-profile board, keeping the core.
+fn arm_a(part: &str, tag: &str) -> (Machine, Arc<rsemu_cpu_arm::aprofile::Arm>) {
+    use rsemu_cpu_arm::aprofile::Arm;
+
+    let cores: Arc<Captured<Arm>> = Arc::new(Captured::new());
+    let kept = Arc::clone(&cores);
+    let mut bindings = catalog::bindings().expect("this build's bindings");
+    bindings.replace("cpu.arm", move |props| {
+        let cpu = Arc::new(Arm::from_props(props)?);
+        kept.push(&cpu);
+        Ok(cpu)
+    });
+    let options = BuildOptions::new()
+        .with_classes(catalog::classes())
+        .with_bindings(bindings);
+    let registry = catalog::registry().expect("a registry");
+    let source = ARM_BOARD.replace("PART", part);
+    let machine = build(
+        &format!("gdb-watch-arm.{tag}"),
+        &source,
+        &registry,
+        &options,
+    )
+    .unwrap_or_else(|e| panic!("the A-profile fixture does not realize ({part}): {e}"));
+    let cpu = cores.last().expect("the binding captured the core");
+    (machine, cpu)
+}
+
+/// The A32 twin of [`A64_LOOP`], from the reset vector (ARM ARM, DDI 0406C,
+/// A8.8.63 `LDR` (immediate), A8.8.64 `LDR` (literal), A8.8.204 `STR` and
+/// A8.8.18 `B`):
+///
+/// ```text
+///   00  e59f7018  ldr r7, [pc, #24]   ; the word at 0x20: 0x2000
+///   04  e5976000  ldr r6, [r7]        ; the load
+///   08  e5876004  str r6, [r7, #4]    ; the store
+///   0c  eafffffc  b   0x04
+/// ```
+const ARM_LOOP: [u32; 4] = [0xe59f_7018, 0xe597_6000, 0xe587_6004, 0xeaff_fffc];
+/// The same loop in Thumb, at `0x40` (A8.8.63 and A8.8.204 encoding T1,
+/// A8.8.18 encoding T2):
+///
+/// ```text
+///   40  683e  ldr r6, [r7]
+///   42  607e  str r6, [r7, #4]
+///   44  e7fc  b   0x40
+/// ```
+const THUMB_LOOP: [u16; 3] = [0x683e, 0x607e, 0xe7fc];
+const THUMB_CODE: u64 = 0x40;
+/// What turns the MMU on, at `0x100`: three writes to CP15 (A8.8.98 `MCR`;
+/// B4.1.154 `TTBR0`, B4.1.43 `DACR`, B4.1.130 `SCTLR`), with the values in
+/// `r0` to `r2`.
+///
+/// ```text
+///   100  ee020f10  mcr p15, 0, r0, c2, c0, 0
+///   104  ee031f10  mcr p15, 0, r1, c3, c0, 0
+///   108  ee012f10  mcr p15, 0, r2, c1, c0, 0
+///   10c  e1a00000  nop
+/// ```
+const ARM_MMU_ON: [u32; 4] = [0xee02_0f10, 0xee03_1f10, 0xee01_2f10, 0xe1a0_0000];
+/// `CPSR.T` (B1.3.3).
+const CPSR_T: u32 = 1 << 5;
+/// The two megabytes [`VIRT`] and the megabyte after it are mapped onto —
+/// not neighbours, as [`PHYS`] and [`PHYS_NEXT`] are not.
+const ARM_PHYS: u64 = 0x10_0000;
+const ARM_PHYS_NEXT: u64 = 0x30_0000;
+
+/// Which instruction set an A-profile test runs its loop in, and where the
+/// three instructions of the loop then are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum State {
+    Arm,
+    Thumb,
+}
+
+impl State {
+    /// The store, and the branch after it.
+    const fn places(self) -> (u64, u64) {
+        match self {
+            State::Arm => (0x08, 0x0c),
+            State::Thumb => (THUMB_CODE + 2, THUMB_CODE + 4),
+        }
+    }
+}
+
+/// An A-profile core that has left reset and stands on the load of
+/// [`ARM_LOOP`], with `r7` pointing at `0x2000`.
+fn arm_session(machine: &mut Machine) -> Session<'_> {
+    let mut gdb = Session::new(machine);
+    gdb.poke(0, &words(&ARM_LOOP));
+    gdb.poke(0x20, &0x2000u32.to_le_bytes());
+    gdb.poke(THUMB_CODE, &halfwords(&THUMB_LOOP));
+    gdb.poke(0x100, &words(&ARM_MMU_ON));
+    for _ in 0..4 {
+        if gdb.pc(0) == 4 {
+            return gdb;
+        }
+        assert_eq!(gdb.ask("s"), "T05thread:1;");
+    }
+    panic!("the core never reached its loop; it is at {:#x}", gdb.pc(0));
+}
+
+/// Put the core on the load of its loop in `state`, with `r7` the address
+/// it loads from.
+fn arm_enter(core: &rsemu_cpu_arm::aprofile::Arm, state: State, r7: u32) {
+    match state {
+        State::Arm => {
+            core.set_cpsr(core.cpsr() & !CPSR_T);
+            core.set_pc(4);
+        }
+        State::Thumb => {
+            core.set_cpsr(core.cpsr() | CPSR_T);
+            core.set_pc(THUMB_CODE as u32);
+        }
+    }
+    core.set_reg(7, r7);
+    assert_eq!(core.is_thumb(), state == State::Thumb);
+}
+
+/// Turn an A-profile core's MMU on, by having the guest run [`ARM_MMU_ON`]:
+/// the core's CP15 has no other way in.
+///
+/// A first-level table of sections at [`TABLES`] (DDI 0406C B3.5.1, and for
+/// the ARMv5 part DDI 0100I B4.7.4): the first megabyte onto itself, where
+/// the code and the table are, and the two megabytes at [`VIRT`] onto
+/// [`ARM_PHYS`] and [`ARM_PHYS_NEXT`]. Every section is read-write
+/// (`AP = 0b11`) in domain 0, which `DACR` makes a client domain. Bit 4 of a
+/// section descriptor is should-be-one on ARMv5 and execute-never on ARMv7.
+fn arm_mmu_on(gdb: &mut Session<'_>, core: &rsemu_cpu_arm::aprofile::Arm) {
+    let v7 = core.cp15v7().is_some();
+    let section: u64 = 0b10 | (0b11 << 10) | if v7 { 0 } else { 1 << 4 };
+    let mut put = |index: u64, base: u64| {
+        gdb.target
+            .write_physical(
+                0,
+                TABLES + index * 4,
+                &((base | section) as u32).to_le_bytes(),
+            )
+            .expect("the table is in RAM");
+    };
+    put(0, 0);
+    put(VIRT >> 20, ARM_PHYS);
+    put((VIRT >> 20) + 1, ARM_PHYS_NEXT);
+    let sctlr = match (core.cp15v7(), core.cp15()) {
+        (Some(cp15), _) => cp15.sctlr(),
+        (None, Some(cp15)) => cp15.control(),
+        (None, None) => panic!("the part has no CP15"),
+    };
+    core.set_cpsr(core.cpsr() & !CPSR_T);
+    core.set_reg(0, TABLES as u32);
+    core.set_reg(1, 0b01);
+    core.set_reg(2, sctlr | 1);
+    core.set_pc(0x100);
+    for _ in 0..3 {
+        assert_eq!(gdb.ask("s"), "T05thread:1;");
+    }
+    assert_eq!(gdb.pc(0), 0x10c);
+    assert_eq!(
+        gdb.target.translate(0, VIRT + 4).ok(),
+        Some(ARM_PHYS + 4),
+        "the MMU is on and the debugger walks its tables"
+    );
+}
+
+#[test]
+fn an_aarch32_core_serves_write_read_and_access_watchpoints_in_arm_and_thumb_state() {
+    for part in ARM_PARTS {
+        let (mut machine, core) = arm_a(part, "kinds");
+        assert_eq!(observable(&machine), vec![AccessKinds::ALL], "{part}");
+        let mut gdb = arm_session(&mut machine);
+        let cpsr = gdb.target.arch(0).expect("an arch").regs.len() - 1;
+
+        for state in [State::Arm, State::Thumb] {
+            let (store, branch) = state.places();
+            let what = format!("{part}, {state:?}");
+            arm_enter(&core, state, 0x2000);
+
+            // `Z2`: the store of the zero already there.
+            assert_eq!(gdb.ask("Z2,2004,4"), "OK");
+            for _ in 0..2 {
+                assert_eq!(gdb.cont(), "T05thread:1;watch:2004;", "{what}");
+                // The next instruction's address, with no Thumb bit in it:
+                // the state is `CPSR.T`, which the register file has.
+                assert_eq!(gdb.pc(0), branch, "{what}: past the store");
+                assert_eq!(u64::from(core.pc()), branch, "{what}");
+                let flags = gdb.target.read_register(0, cpsr).expect("cpsr reads");
+                assert_eq!(
+                    u32::from_le_bytes(flags.try_into().expect("four bytes")) & CPSR_T != 0,
+                    state == State::Thumb,
+                    "{what}"
+                );
+                assert_eq!(gdb.peek(0x2004, 4), [0u8; 4]);
+            }
+            assert_eq!(gdb.ask("z2,2004,4"), "OK");
+            gdb.runs_on(8);
+
+            // `Z3`: the load, and only the load.
+            assert_eq!(gdb.ask("Z3,2000,4"), "OK");
+            assert_eq!(gdb.ask("Z3,2004,4"), "OK");
+            for _ in 0..2 {
+                assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;", "{what}");
+                assert_eq!(gdb.pc(0), store, "{what}: past the load");
+            }
+            assert_eq!(gdb.ask("z3,2000,4"), "OK");
+            assert_eq!(gdb.ask("z3,2004,4"), "OK");
+
+            // `Z4` over both, and one byte of the stored word.
+            assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                seen.push((gdb.cont(), gdb.pc(0)));
+            }
+            assert_ne!(seen[0], seen[1], "{what}");
+            seen.sort();
+            seen.dedup();
+            assert_eq!(
+                seen,
+                vec![
+                    (String::from("T05thread:1;awatch:2000;"), store),
+                    (String::from("T05thread:1;awatch:2004;"), branch),
+                ],
+                "{what}"
+            );
+            assert_eq!(gdb.ask("z4,2000,8"), "OK");
+            assert_eq!(gdb.ask("Z2,2006,1"), "OK");
+            assert_eq!(gdb.cont(), "T05thread:1;watch:2006;", "{what}");
+            assert_eq!(gdb.pc(0), branch, "{what}");
+            assert_eq!(gdb.ask("z2,2006,1"), "OK");
+
+            // By single steps from that stop: one instruction a step, and
+            // the one that makes the access says so.
+            assert_eq!(gdb.ask("Z4,2004,4"), "OK");
+            assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the branch");
+            assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the load");
+            assert_eq!(gdb.pc(0), store, "{what}");
+            assert_eq!(gdb.ask("s"), "T05thread:1;awatch:2004;", "{what}");
+            assert_eq!(gdb.pc(0), branch, "{what}");
+            assert_eq!(gdb.ask("z4,2004,4"), "OK");
+            // A breakpoint is an address with no Thumb bit, as the program
+            // counter is.
+            assert_eq!(gdb.ask(&format!("Z1,{store:x},2")), "OK");
+            assert_eq!(gdb.cont(), "T05thread:1;", "{what}");
+            assert_eq!(gdb.pc(0), store, "{what}");
+            assert_eq!(gdb.ask(&format!("z1,{store:x},2")), "OK");
+
+            // The word after the stored one is nobody's.
+            assert_eq!(gdb.ask("Z4,2008,4"), "OK");
+            gdb.runs_on(8);
+            assert_eq!(gdb.ask("z4,2008,4"), "OK");
+        }
+        assert!(gdb.target.machine_mut().take_access_stops().is_empty());
+    }
+}
+
+#[test]
+fn an_aarch32_watchpoint_under_the_mmu_is_on_the_virtual_address() {
+    for part in ARM_PARTS {
+        let (mut machine, core) = arm_a(part, "mmu");
+        let mut gdb = arm_session(&mut machine);
+        arm_mmu_on(&mut gdb, &core);
+        // As on the other paged cores, a map of the bus is not offered to a
+        // client whose addresses are virtual.
+        assert!(
+            !gdb.ask("qSupported:swbreak+")
+                .contains("qXfer:memory-map:read+")
+        );
+        let value = [0x78, 0x56, 0x34, 0x12];
+        gdb.target
+            .write_physical(0, ARM_PHYS, &value)
+            .expect("the section is RAM");
+        assert_eq!(gdb.ask("m40000000,4"), "78563412");
+
+        for state in [State::Arm, State::Thumb] {
+            let (store, branch) = state.places();
+            let what = format!("{part}, {state:?}");
+            arm_enter(&core, state, VIRT as u32);
+            gdb.target
+                .write_physical(0, ARM_PHYS + 4, &[0; 4])
+                .expect("the section is RAM");
+
+            // `Z2` names the address the program uses, and the reply names
+            // it back; the store went where the table put that address.
+            assert_eq!(gdb.ask("Z2,40000004,4"), "OK");
+            assert_eq!(gdb.cont(), "T05thread:1;watch:40000004;", "{what}");
+            assert_eq!(gdb.pc(0), branch, "{what}");
+            assert_eq!(physical(&gdb, ARM_PHYS + 4, 4), value, "{what}");
+            assert_eq!(gdb.ask("m40000004,4"), "78563412");
+            assert_eq!(gdb.ask("z2,40000004,4"), "OK");
+            assert_eq!(gdb.ask("Z3,40000000,4"), "OK");
+            assert_eq!(gdb.cont(), "T05thread:1;rwatch:40000000;", "{what}");
+            assert_eq!(gdb.pc(0), store, "{what}");
+            assert_eq!(gdb.ask("z3,40000000,4"), "OK");
+            assert_eq!(gdb.ask("Z4,40000006,4"), "OK");
+            assert_eq!(gdb.cont(), "T05thread:1;awatch:40000006;", "{what}");
+            assert_eq!(gdb.pc(0), branch, "{what}: the store, not the load");
+            assert_eq!(gdb.ask("z4,40000006,4"), "OK");
+
+            // The watchpoint follows the address and not the memory: the
+            // same bytes are at their own physical address too, which the
+            // table does not map, and the program does not go that way.
+            assert_eq!(gdb.ask("Z4,100000,8"), "OK");
+            gdb.runs_on(8);
+            assert_eq!(gdb.ask("z4,100000,8"), "OK");
+        }
+        assert!(gdb.target.machine_mut().take_access_stops().is_empty());
+    }
+}
+
+#[test]
+fn an_aarch32_watchpoint_is_hit_by_an_access_that_crosses_into_its_section() {
+    // ARMv7 only: an ARMv5 part issues an unaligned word access at the
+    // address rounded down, so it has no access that crosses.
+    let (mut machine, core) = arm_a(ARM_PARTS[1], "cross");
+    let mut gdb = arm_session(&mut machine);
+    arm_mmu_on(&mut gdb, &core);
+    // The load is of `…ffffa`, inside the first megabyte; the store, four
+    // bytes on, is of `…ffffe` to `…00001`: two bytes in each section.
+    arm_enter(&core, State::Arm, VIRT as u32 + 0xf_fffa);
+    let value = [0xd1, 0xd2, 0xd3, 0xd4];
+    gdb.target
+        .write_physical(0, ARM_PHYS + 0xf_fffa, &value)
+        .expect("the section is RAM");
+
+    assert_eq!(gdb.ask("Z2,400fffff,2"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:400fffff;");
+    assert_eq!(gdb.pc(0), 0x0c, "past the store");
+    // Two halves, in two sections that are not neighbours.
+    assert_eq!(physical(&gdb, ARM_PHYS + 0xf_fffe, 2), value[..2]);
+    assert_eq!(physical(&gdb, ARM_PHYS_NEXT, 2), value[2..]);
+    assert_eq!(gdb.ask("m400ffffe,4"), "d1d2d3d4");
+    assert_eq!(gdb.ask("z2,400fffff,2"), "OK");
+    // A range wholly in the second section, which the store begins below.
+    assert_eq!(gdb.ask("Z2,40100000,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40100000;");
+    assert_eq!(gdb.ask("z2,40100000,4"), "OK");
+    // The last byte it writes, and then the first it does not.
+    assert_eq!(gdb.ask("Z4,40100001,1"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40100001;");
+    assert_eq!(gdb.pc(0), 0x0c);
+    assert_eq!(gdb.ask("z4,40100001,1"), "OK");
+    assert_eq!(gdb.ask("Z4,40100002,2"), "OK");
+    gdb.runs_on(8);
 }
 
 // ---------------------------------------------------------------------------

@@ -47,10 +47,13 @@ rsemu-dev-apple = { version = "0.2", features = ["machine-apple1"] }
 # beside a 6502, `riscv-virt` on its translating engines, and the USB mouse a
 # VNC pointer drives, and the bus fabrics they sit on.
 rsemu-bus = { version = "0.2", features = ["bus-usb"] }
-# The A64 core and the x86 core are the two that report their guest's memory
-# accesses, which is what tests/gdb_watch.rs sets `Z2`/`Z3`/`Z4` on.
-rsemu-cpu-arm = { version = "0.4.17", features = ["cpu-arm-v7m", "cpu-arm-a64"] }
-rsemu-cpu-x86 = { version = "0.4.8", features = ["cpu-x86"] }
+# The cores that report their guest's memory accesses, which is what
+# tests/gdb_watch.rs sets `Z2`/`Z3`/`Z4` on: A64, x86, and from rsemu-cpu-arm
+# 0.4.18 the M-profile core (ARMv6-M and Armv8-M parts with it) and the
+# AArch32 A-profile one. `-vfp` is there because a Cortex-A9 does not
+# construct without its floating point.
+rsemu-cpu-arm = { version = "0.4.18", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
+rsemu-cpu-x86 = { version = "0.4.9", features = ["cpu-x86"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
 rsemu-dev-platform = { version = "0.2", features = ["machine-riscv-virt", "cpu-riscv-lift", "jit"] }
