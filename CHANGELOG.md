@@ -10,6 +10,13 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.6](https://github.com/rsemu/rsemu-host/compare/v0.2.5...v0.2.6) - 2026-12-23
+
+### Fixed
+
+- *(gdb)* offer no memory map while the CPU is translating, and test against a real gdb
+- *(gdb)* remove a watchpoint whichever thread of its address space is selected
+- *(gdb)* queue simultaneous stops and report each at the next resume
 ## [0.2.5](https://github.com/rsemu/rsemu-host/compare/v0.2.4...v0.2.5) - 2026-12-23
 
 ### Added
