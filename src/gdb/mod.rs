@@ -47,7 +47,7 @@
 //! * **Observed**, when every CPU in that thread's address space reports its
 //!   guest's data accesses
 //!   ([`Device::access_watch_kinds`](rsemu_core::device::Device::access_watch_kinds);
-//!   today the A64 core and the x86 core). The stub hands each of those
+//!   the table below says which do). The stub hands each of those
 //!   cores the armed ranges through
 //!   [`Machine::attach_access_watch`](rsemu_core::machine::Machine::attach_access_watch)
 //!   and the core stops itself. `Z2` stops on any store that touches the
@@ -61,6 +61,18 @@
 //!   client learns the kind is not available: a read leaves nothing behind to
 //!   poll for, and they are refused rather than faked.
 //!
+//! Which core is served which way is asked of the core and not kept in a
+//! list here, so this table is what the cores answer today:
+//!
+//! | Core | `Z2` | `Z3`, `Z4` |
+//! | --- | --- | --- |
+//! | `cpu.arm.a64` — AArch64 | observed | observed |
+//! | `cpu.arm` — AArch32 A profile, ARMv5TE to ARMv8-A, ARM and Thumb state (`rsemu-cpu-arm` 0.4.18 on) | observed | observed |
+//! | `cpu.arm.v7m` — M profile, ARMv6-M, ARMv7-M and Armv8-M parts (`rsemu-cpu-arm` 0.4.18 on) | observed | observed |
+//! | `cpu.x86` — every variant and mode | observed | observed |
+//! | every other core — the 6502, RISC-V and the rest | polled | refused |
+//! | any core sharing its address space with one that is polled | polled | refused |
+//!
 //! What that leaves a user to know:
 //!
 //! * **What is seen.** An observed watchpoint sees what the *guest program*
@@ -71,7 +83,9 @@
 //! * **The address is the one the guest program uses.** A watchpoint is
 //!   matched against the address the core reports for the access
 //!   ([`MemAccess::address`](rsemu_core::exec::observe::MemAccess::address)):
-//!   virtual on AArch64, linear on x86. That is the address a `Z` packet
+//!   virtual on AArch64 and on the AArch32 A profile, linear on x86, and
+//!   the bus address on the M profile, which translates nothing. That is
+//!   the address a `Z` packet
 //!   carries and the one `m` reads through
 //!   [`Device::debug_translate`](rsemu_core::device::Device::debug_translate),
 //!   so for a flat guest — and for a paged one watched at the virtual address
@@ -86,6 +100,34 @@
 //!   pointer's address, tag and all, and a watchpoint set on the untagged
 //!   address — the one a client has — is hit through a tagged pointer. The
 //!   stop reply names the address with the top byte the `Z` packet had.
+//! * **Bit-banding, on the M profile.** A Cortex-M3 or -M4 gives every bit
+//!   of its first megabyte of SRAM and of peripherals a word of its own in
+//!   an alias window (`0x22000000` and `0x42000000`), and the core reports
+//!   an access through one at the *alias* address — as its own comparators
+//!   see it, and not as the read-modify-write of the word behind. Firmware
+//!   that sets a flag that way would never hit `watch flags`, so a
+//!   watchpoint in a bit-band region is armed on the alias words of its
+//!   bytes too, and an access to one stops with the address of the **byte
+//!   that holds the bit**. A store through the alias is a write and not a
+//!   read. The other way about is not done: a watchpoint set on an alias
+//!   address is hit by an access to that alias only, not by one to the word
+//!   behind it. Whether the part has the windows is not something a core
+//!   can be asked, so the bus is: a watched byte's alias words count as
+//!   aliases when the board maps nothing over them, which is right for a
+//!   part that bit-bands (the core decodes the alias before the bus) and
+//!   for one that does not on a board with memory or peripherals there (an
+//!   Armv8-M SoC with peripherals at `0x42000000`). It is wrong in one
+//!   corner — a part *without* the windows, nothing mapped there, and a bus
+//!   that answers an unmapped access instead of faulting it: such an access
+//!   is reported as one to the byte the alias would have named.
+//! * **An exception frame is an access, on the M profile.** The words an
+//!   exception entry pushes and its return pops are the processor's own
+//!   stores and loads and hit a watchpoint on the stack like any other. The
+//!   stop is then with the exception *taken* — the program counter is the
+//!   handler's first instruction — or returned from. The record of an
+//!   access does not carry the security state it was made in, so on a part
+//!   with the Security Extension a watchpoint is matched on the address in
+//!   both states.
 //! * **It is the memory's, not a thread's.** A `Z` packet's address is read
 //!   through the selected thread, but the watchpoint is one per range and
 //!   kind in that thread's *address space*: `z` removes it whichever thread
@@ -94,7 +136,10 @@
 //! * **The program counter is past the instruction**, on every architecture.
 //!   The core stops when the instruction that made the access is complete —
 //!   the store is in memory, the load in its register — and nothing after it
-//!   has run. The protocol's documentation gives a watchpoint stop a data
+//!   has run. It is the instruction's address and nothing else: in Thumb
+//!   state, and on the M profile always, the state bit is in `cpsr` or
+//!   `xpsr` and not in bit 0 of `pc`, as it is not in a breakpoint's
+//!   address. The protocol's documentation gives a watchpoint stop a data
 //!   address and says nothing of the program counter (GDB manual, "Stop
 //!   Reply Packets"), so what a client expects is its architecture's
 //!   convention. On x86 a data breakpoint is a trap, taken after the
@@ -104,7 +149,9 @@
 //!   D2.10), so a client that assumes so steps the *next* instruction before
 //!   it compares values: the old and new values it prints are right unless
 //!   that next instruction writes the same bytes, and the location it shows
-//!   is one instruction late.
+//!   is one instruction late. The 32-bit Arm cores stop the same way, and
+//!   what a client for them does with it has not been tried: the GDB this
+//!   was developed against has no Arm port.
 //!
 //!   That cannot be put right here. The access observer is told of an access
 //!   once it has happened and cannot stop the instruction short
@@ -139,6 +186,9 @@
 //!   translating engine interprets while it is watched. With several CPUs, or
 //!   with a breakpoint or a polled watchpoint armed as well, the machine is
 //!   walked a tick at a time so that every CPU is on the instruction.
+//!   A slice of free running ends on the scheduler's quantum grid, so that
+//!   a machine stopped by Ctrl-C has every processor standing where virtual
+//!   time says and the step after it is one instruction.
 //!
 //! The watch is taken off the cores again when the watchpoint is removed and
 //! when the client goes away ([`DebugTarget::client_gone`]).
