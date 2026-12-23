@@ -46,11 +46,11 @@
 use ::core::fmt;
 use ::core::fmt::Write as _;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use rsemu_core::clock::GlobalTime;
 use rsemu_core::device::DeviceClass;
-use rsemu_core::exec::Access;
 use rsemu_core::exec::observe::{
     AccessKinds, AccessObserver, AccessWatch, MemAccess, Verdict, WatchSet,
 };
@@ -591,6 +591,12 @@ pub trait DebugTarget {
     ///
     /// Bounded rather than open-ended so the caller keeps servicing the socket:
     /// this is what makes Ctrl-C work.
+    ///
+    /// A target that has more than one stop to report at once returns one
+    /// and keeps the rest for the calls that follow, each of which returns
+    /// the next **without running the machine**: a stop reply carries one
+    /// stop, and the protocol's all-stop mode answers one resume with one
+    /// reply. [`step`](DebugTarget::step) does the same.
     fn resume(&mut self) -> TargetResult<Option<Stop>>;
 
     /// Told whether the session currently has the machine stopped.
@@ -735,6 +741,12 @@ struct Cpu {
     domain: rsemu_core::clock::DomainId,
     requester: RequesterId,
     space: Option<usize>,
+    /// The bits of an address this processor compares a watchpoint on: all
+    /// of them, or all but the top byte ([`TAG_MASK`]) on AArch64.
+    compared: u64,
+    /// What this processor's access observer has seen and not yet been
+    /// asked about.
+    tap: Arc<AccessTap>,
 }
 
 /// A watched range and the bytes it last held.
@@ -769,30 +781,145 @@ impl Observed {
         self.addr.saturating_add(self.len - 1)
     }
 
-    /// Whether an access of `width` bytes at `address` touches this range.
-    fn touched_by(&self, address: u64, width: u64) -> bool {
+    /// Whether an access of `width` bytes at `address` touches this range,
+    /// comparing only the address bits in `compared`.
+    fn touched_by(&self, address: u64, width: u64, compared: u64) -> bool {
+        let (first, last) = self.bounds(compared);
+        let address = if self.spans_tags(compared) {
+            address
+        } else {
+            address & compared
+        };
         let end = address.wrapping_add(width - 1);
         if end < address {
             // Off the top of the address space and round to zero, as
             // `WatchSet::hits` reads it.
-            return self.last() >= address || self.addr <= end;
+            return last >= address || first <= end;
         }
-        self.addr <= end && self.last() >= address
+        first <= end && last >= address
+    }
+
+    /// The watched range with only the bits in `compared` kept.
+    ///
+    /// A range whose two ends differ outside those bits — one that crosses
+    /// a top-byte boundary — is compared whole, as it was given.
+    const fn bounds(&self, compared: u64) -> (u64, u64) {
+        if self.spans_tags(compared) {
+            (self.addr, self.last())
+        } else {
+            (self.addr & compared, self.last() & compared)
+        }
+    }
+
+    /// Whether the two ends of the range differ in a bit outside
+    /// `compared`.
+    const fn spans_tags(&self, compared: u64) -> bool {
+        self.addr & !compared != self.last() & !compared
+    }
+
+    /// The address a stop reply gives for an access at `address` that
+    /// touched this range: the access's own first byte when that is a
+    /// watched one, and the range's first address when the access began
+    /// below it. Always an address inside the range **as the client wrote
+    /// it**, because a client looks the address up among its own
+    /// watchpoints — so a pointer's tag byte is replaced by the range's.
+    fn reported(&self, address: u64, compared: u64) -> u64 {
+        let address = if self.spans_tags(compared) {
+            address
+        } else {
+            (address & compared) | (self.addr & !compared)
+        };
+        if (self.addr..=self.last()).contains(&address) {
+            address
+        } else {
+            self.addr
+        }
     }
 }
 
-/// The observer every observed watchpoint shares: it stops the core.
+/// The address bits an AArch64 watchpoint is compared on: all but the top
+/// byte.
+///
+/// With top-byte-ignore on (`TCR_ELx.TBI0`/`TBI1`) bits 63:56 of a pointer
+/// are a tag the translation ignores, and the core reports an access at the
+/// address *with* its tag, as `FAR_ELx` would. Hardware does not compare
+/// that byte: a watchpoint's address is matched with the top byte ignored
+/// when the address is tagged (Arm ARM, DDI 0487, D2.10 "Watchpoint
+/// exceptions", on the address used for comparison). So a watchpoint on an
+/// AArch64 core is armed at every top byte and matched with it masked.
+///
+/// This costs nothing in accuracy where top-byte-ignore is *off*: an
+/// address that differs from a mapped one only in its top byte is then not
+/// canonical, the access faults, and a faulting access is never reported.
+const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// How many accesses a tap keeps between two looks at it.
+///
+/// A core stops at the end of the instruction that made the first, so more
+/// than a handful means an instruction that ended some other way — a fault
+/// delivered inside the guest — over and over. Past this they are dropped
+/// rather than kept for ever.
+const TAP_LIMIT: usize = 1024;
+
+/// The observer of one processor's watched accesses: it keeps each and
+/// stops the core.
 ///
 /// Nothing to decide, because the [`WatchSet`] it is attached with already
 /// holds exactly the armed ranges, per kind, and a core only reports an
-/// access the set covers.
-#[derive(Debug)]
-struct StopOnAccess;
+/// access the set covers. It *keeps* them, rather than leaving the stop to
+/// [`Machine::take_access_stops`], because that exit names only the first
+/// access an instruction was stopped for, and an instruction can make
+/// several — a copy that loads from one watched word and stores to another.
+/// One tap per processor, so each access is known by who made it.
+#[derive(Debug, Default)]
+struct AccessTap {
+    seen: Mutex<Vec<MemAccess>>,
+}
 
-impl AccessObserver for StopOnAccess {
-    fn access(&self, _access: &MemAccess) -> Verdict {
+impl AccessTap {
+    /// Everything seen since the last call, in program order.
+    fn take(&self) -> Vec<MemAccess> {
+        match self.seen.lock() {
+            Ok(mut seen) => std::mem::take(&mut *seen),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl AccessObserver for AccessTap {
+    fn access(&self, access: &MemAccess) -> Verdict {
+        // A leaf lock, held for one push: what an observer is allowed.
+        if let Ok(mut seen) = self.seen.lock()
+            && seen.len() < TAP_LIMIT
+        {
+            seen.push(*access);
+        }
         Verdict::Stop
     }
+}
+
+/// What a stop that has not been reported yet was for, so that it can be
+/// checked against what is still armed when its turn comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// An access an observed watchpoint covers.
+    Observed(Observed),
+    /// A polled watchpoint whose bytes changed.
+    Polled {
+        /// The CPU the watchpoint was set on.
+        cpu: usize,
+        addr: u64,
+        len: u64,
+    },
+    /// A CPU arrived on a breakpoint.
+    Breakpoint(Breakpoint),
+}
+
+/// A stop waiting to be reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pending {
+    stop: Stop,
+    cause: Cause,
 }
 
 /// An armed breakpoint: an address, and which `Z` packet set it.
@@ -833,6 +960,32 @@ struct Breakpoint {
 /// behind to poll for. The module docs of [`super`] say which watchpoint is
 /// served which way, what address it is matched against, and where the
 /// program counter is when it is reported.
+///
+/// # One stop at a time
+///
+/// A stop reply names one thread and one reason, and in all-stop mode a
+/// resume is answered by exactly one (GDB manual, "Stop Reply Packets" and
+/// "Packets", `vCont`). A machine can have more to say than that: two
+/// processors make watched accesses in the same tick, one instruction loads
+/// from one watched word and stores to another, a second core arrives on a
+/// breakpoint in the tick the first one's watchpoint fires. Every one of
+/// them is queued, and [`resume`](DebugTarget::resume) and
+/// [`step`](DebugTarget::step) hand out the oldest *before running
+/// anything*, so the client is told about each in turn and the guest does
+/// not move in between.
+///
+/// The order is fixed, so a session replays: watched accesses first — by
+/// thread number, and for one thread in the order its program made them —
+/// then breakpoints by thread number, then polled watchpoints in the order
+/// they were set. A step reports what the stepped thread did; what another
+/// thread did meanwhile waits for the next resume.
+///
+/// A queued stop is dropped, unreported, if what it was for is no longer
+/// armed when its turn comes — the watchpoint or breakpoint was removed and
+/// not put back, or the program counter was moved off the breakpoint. It is
+/// asked then and not at the removal because a client removes everything it
+/// has inserted each time the target stops and inserts it again before
+/// resuming.
 #[derive(Debug)]
 pub struct MachineTarget<'a> {
     machine: &'a mut Machine,
@@ -842,6 +995,9 @@ pub struct MachineTarget<'a> {
     watchpoints: Vec<Watch>,
     /// The watchpoints the processors' access observers serve.
     observed: Vec<Observed>,
+    /// Stops that happened and have not been reported: see "One stop at a
+    /// time" above.
+    pending: VecDeque<Pending>,
     /// The kind of the watchpoint behind the last watchpoint stop.
     last_watch: WatchKind,
     /// Per CPU: an address the resume loop must not report until the program
@@ -888,6 +1044,12 @@ impl<'a> MachineTarget<'a> {
                 domain,
                 requester: entry.requester(),
                 space: entry.space_index(),
+                compared: if arch.architecture == Some("aarch64") {
+                    TAG_MASK
+                } else {
+                    u64::MAX
+                },
+                tap: Arc::new(AccessTap::default()),
             });
         }
         let suppress = vec![None; cpus.len()];
@@ -897,6 +1059,7 @@ impl<'a> MachineTarget<'a> {
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             observed: Vec::new(),
+            pending: VecDeque::new(),
             last_watch: WatchKind::Write,
             suppress,
         }
@@ -1351,74 +1514,133 @@ impl<'a> MachineTarget<'a> {
     fn rearm(&mut self) -> bool {
         let mut accepted = true;
         for index in 0..self.cpus.len() {
+            let compared = self.cpus[index].compared;
             let mut set = WatchSet::new();
             for watch in &self.observed {
-                if self.shares_space(watch.cpu, index) {
+                if !self.shares_space(watch.cpu, index) {
+                    continue;
+                }
+                let (first, last) = watch.bounds(compared);
+                if compared == u64::MAX || watch.spans_tags(compared) {
                     set.watch(watch.kind.accesses(), watch.addr..=watch.last());
+                } else {
+                    // Every value of the bits this processor does not
+                    // compare: see `TAG_MASK`.
+                    for tag in 0..=u64::from(u8::MAX) {
+                        let tag = tag << TAG_MASK.trailing_ones();
+                        set.watch(watch.kind.accesses(), first | tag..=last | tag);
+                    }
                 }
             }
-            let watch = (!set.is_empty()).then(|| AccessWatch::new(set, Arc::new(StopOnAccess)));
+            let tap = Arc::clone(&self.cpus[index].tap);
+            let watch = (!set.is_empty()).then(|| AccessWatch::new(set, tap));
             let device = self.cpus[index].device;
             accepted &= self.machine.attach_access_watch(device, watch);
         }
         accepted
     }
 
-    /// The stop an access observer asked for during the run that has just
-    /// returned, if there was one.
+    /// Queue a stop for every watched access the processors made during the
+    /// run that has just returned.
     ///
-    /// Called after every run while an observed watchpoint is armed, so a
-    /// stop is never left with the machine to be mistaken for a later one.
-    /// Two processors can stop in the same round; the first is reported and
-    /// the other's is dropped, as a second breakpoint hit in the same tick
-    /// is. Its instruction is complete either way.
-    fn access_stop(&mut self) -> Option<Stop> {
+    /// Called after every run while an observed watchpoint is armed, so
+    /// nothing is left with a core to be mistaken for a later access. The
+    /// order is the one the stops are reported in: processors in thread
+    /// order, and each processor's accesses in the order its program made
+    /// them. Several accesses by one processor that belong to the same
+    /// watchpoint — both halves of a read-modify-write under `Z4` — are one
+    /// stop, as they are one debug exception on hardware; accesses that
+    /// belong to different watchpoints are a stop each.
+    fn collect_accesses(&mut self) {
         if self.observed.is_empty() {
-            return None;
+            return;
         }
-        for stop in self.machine.take_access_stops() {
-            let Some(cpu) = self.cpus.iter().position(|c| c.device == stop.device) else {
-                continue;
-            };
-            let exit = stop.exit;
-            let wanted = match exit.access {
-                Access::Write => AccessKinds::STORE,
-                Access::Read => AccessKinds::LOAD,
-                _ => continue,
-            };
-            // `detail` is the access's width; the address is its first byte,
-            // which may be below the watched range.
-            let width = exit.detail.max(1);
-            let hit = self.observed.iter().find(|w| {
-                self.shares_space(w.cpu, cpu)
-                    && w.kind.accesses().contains(wanted)
-                    && w.touched_by(exit.address, width)
-            });
-            let (kind, addr) = match hit {
-                // GDB looks the address up among its watchpoints' ranges,
-                // so it is given one inside the range.
-                Some(w) if (w.addr..=w.last()).contains(&exit.address) => (w.kind, exit.address),
-                Some(w) => (w.kind, w.addr),
-                // No watchpoint claims it, which the set the core was given
-                // rules out. The core has stopped all the same.
-                None if exit.access == Access::Write => (WatchKind::Write, exit.address),
-                None => (WatchKind::Read, exit.address),
-            };
-            self.last_watch = kind;
-            return Some(Stop {
-                cpu,
-                kind: StopKind::Watchpoint { addr },
-            });
+        // The machine's own record of who stopped says less than the taps
+        // do, and is taken so that it does not grow.
+        let _ = self.machine.take_access_stops();
+        for cpu in 0..self.cpus.len() {
+            let compared = self.cpus[cpu].compared;
+            let mut claimed: Vec<Observed> = Vec::new();
+            for access in self.cpus[cpu].tap.take() {
+                let wanted = AccessKinds::of(access.kind());
+                let width = u64::from(access.width().max(1));
+                // The watchpoint set first is the one an access that
+                // touches several is named for.
+                let Some(watch) = self.observed.iter().copied().find(|w| {
+                    self.shares_space(w.cpu, cpu)
+                        && w.kind.accesses().contains(wanted)
+                        && w.touched_by(access.address(), width, compared)
+                }) else {
+                    // No watchpoint claims it: one was removed between the
+                    // access and now. The core has stopped all the same.
+                    continue;
+                };
+                if claimed.contains(&watch) {
+                    continue;
+                }
+                claimed.push(watch);
+                self.pending.push_back(Pending {
+                    stop: Stop {
+                        cpu,
+                        kind: StopKind::Watchpoint {
+                            addr: watch.reported(access.address(), compared),
+                        },
+                    },
+                    cause: Cause::Observed(watch),
+                });
+            }
+        }
+    }
+
+    /// Whether a queued stop is still worth reporting.
+    ///
+    /// It is while what it was for is still armed. A client takes its
+    /// breakpoints and watchpoints out when the target stops and puts them
+    /// back before it resumes, so this is asked at the resume and not at
+    /// the removal: a stop whose watchpoint went and came back is still
+    /// owed, and one whose watchpoint was deleted is not.
+    fn still_owed(&self, pending: &Pending) -> bool {
+        match pending.cause {
+            Cause::Observed(watch) => self.observed.contains(&watch),
+            Cause::Polled { cpu, addr, len } => self
+                .watchpoints
+                .iter()
+                .any(|w| w.cpu == cpu && w.addr == addr && w.len == len),
+            // And the CPU has to be standing on it still: the client may
+            // have moved the program counter.
+            Cause::Breakpoint(point) => {
+                self.breakpoints.contains(&point)
+                    && self.pc_of(pending.stop.cpu).ok() == Some(point.addr)
+            }
+        }
+    }
+
+    /// The next queued stop that is still owed, taken off the queue.
+    ///
+    /// `wanted` picks among them; the ones it passes over stay queued, and
+    /// the ones no longer owed are dropped as they are met.
+    fn take_pending(&mut self, wanted: impl Fn(&Pending) -> bool) -> Option<Stop> {
+        let mut at = 0;
+        while let Some(pending) = self.pending.get(at).copied() {
+            if !self.still_owed(&pending) {
+                self.pending.remove(at);
+            } else if wanted(&pending) {
+                self.pending.remove(at);
+                match pending.cause {
+                    Cause::Observed(watch) => self.last_watch = watch.kind,
+                    Cause::Polled { .. } => self.last_watch = WatchKind::Write,
+                    Cause::Breakpoint(_) => {}
+                }
+                return Some(pending.stop);
+            } else {
+                at += 1;
+            }
         }
         None
     }
 
-    /// Re-read every watched range, and report the first one that moved.
-    fn poll_watchpoints(&mut self) -> TargetResult<Option<(usize, u64)>> {
-        if self.watchpoints.is_empty() {
-            return Ok(None);
-        }
-        let mut hit = None;
+    /// Re-read every polled range, and queue a stop for each one that moved.
+    fn poll_watchpoints(&mut self) {
         for i in 0..self.watchpoints.len() {
             let (cpu, addr, len) = {
                 let watch = &self.watchpoints[i];
@@ -1434,15 +1656,15 @@ impl<'a> MachineTarget<'a> {
             let watch = &mut self.watchpoints[i];
             if watch.shadow != now {
                 watch.shadow = now;
-                if hit.is_none() {
-                    hit = Some((cpu, addr));
-                }
+                self.pending.push_back(Pending {
+                    stop: Stop {
+                        cpu,
+                        kind: StopKind::Watchpoint { addr },
+                    },
+                    cause: Cause::Polled { cpu, addr, len },
+                });
             }
         }
-        if hit.is_some() {
-            self.last_watch = WatchKind::Write;
-        }
-        Ok(hit)
     }
 
     /// Tell every CPU that guest memory changed under it.
@@ -1510,10 +1732,15 @@ impl<'a> MachineTarget<'a> {
         }
     }
 
-    /// Whether any CPU is standing on an armed breakpoint.
-    fn breakpoint_hit(&mut self) -> TargetResult<Option<Stop>> {
+    /// Queue a stop for every CPU that has arrived on an armed breakpoint.
+    ///
+    /// Every one, in thread order: two cores can reach breakpoints in the
+    /// same tick, and the one not reported now would be standing on its
+    /// breakpoint at the next resume, which is exactly what
+    /// [`DebugTarget::begin_resume`] tells this not to report.
+    fn breakpoint_hits(&mut self) -> TargetResult<()> {
         if self.breakpoints.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         for index in 0..self.cpus.len() {
             let pc = self.pc_of(index)?;
@@ -1523,16 +1750,19 @@ impl<'a> MachineTarget<'a> {
             if let Some(slot) = self.suppress.get_mut(index) {
                 *slot = None;
             }
-            if let Some(point) = self.breakpoints.iter().find(|b| b.addr == pc) {
-                return Ok(Some(Stop {
-                    cpu: index,
-                    kind: StopKind::Breakpoint {
-                        hardware: point.hardware,
+            if let Some(point) = self.breakpoints.iter().find(|b| b.addr == pc).copied() {
+                self.pending.push_back(Pending {
+                    stop: Stop {
+                        cpu: index,
+                        kind: StopKind::Breakpoint {
+                            hardware: point.hardware,
+                        },
                     },
-                }));
+                    cause: Cause::Breakpoint(point),
+                });
             }
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -1945,9 +2175,11 @@ impl DebugTarget for MachineTarget<'_> {
         let before = self.observed.len();
         self.observed.retain(|w| *w != watch);
         if self.observed.len() != before {
+            // A stop already queued for it stays queued: the client may be
+            // about to put the watchpoint back, and `still_owed` is asked
+            // when it resumes. Nothing new can be: every run is followed by
+            // `collect_accesses`, so no core is holding an access now.
             let _ = self.rearm();
-            // Whatever a core stopped on belonged to the watchpoint that is
-            // gone, or is about to be reported by nobody.
             let _ = self.machine.take_access_stops();
         }
         match kind {
@@ -1961,6 +2193,8 @@ impl DebugTarget for MachineTarget<'_> {
     }
 
     fn client_gone(&mut self) {
+        // Nobody is left to report a queued stop to.
+        self.pending.clear();
         if !self.observed.is_empty() {
             self.observed.clear();
             let _ = self.rearm();
@@ -2003,15 +2237,29 @@ impl DebugTarget for MachineTarget<'_> {
     }
 
     fn step(&mut self, cpu: usize) -> TargetResult<Stop> {
+        self.cpu(cpu)?;
+        // A stop already owed to the client is this resume's answer, and
+        // nothing runs: see "One stop at a time".
+        if let Some(stop) = self.take_pending(|_| true) {
+            return Ok(stop);
+        }
         let before_pc = self.pc_of(cpu)?;
         let before_retired = self.retired(cpu)?;
-        let mut observed = None;
+        // Where the *other* CPUs stand, so that one of them arriving on a
+        // breakpoint while this one steps is told from one that was
+        // already there.
+        let mut stood: Vec<Option<u64>> = Vec::new();
+        if !self.breakpoints.is_empty() {
+            for index in 0..self.cpus.len() {
+                stood.push(self.pc_of(index).ok());
+            }
+        }
         for _ in 0..MAX_TICKS_PER_INSN {
             self.tick()?;
+            self.collect_accesses();
             // A core an observer stopped has finished its instruction, and
-            // that is where this step ends whichever CPU it was.
-            observed = self.access_stop();
-            if observed.is_some() {
+            // when it is this one that is where the step ends.
+            if self.pending.iter().any(|p| p.stop.cpu == cpu) {
                 break;
             }
             let moved = match before_retired {
@@ -2028,14 +2276,36 @@ impl DebugTarget for MachineTarget<'_> {
         if let Some(slot) = self.suppress.get_mut(cpu) {
             *slot = None;
         }
-        if let Some(stop) = observed {
-            return Ok(stop);
+        for (index, before) in stood.into_iter().enumerate() {
+            if index == cpu {
+                // Stepping onto a breakpoint is a finished step.
+                continue;
+            }
+            let Ok(pc) = self.pc_of(index) else { continue };
+            if before == Some(pc) {
+                continue;
+            }
+            if let Some(point) = self.breakpoints.iter().find(|b| b.addr == pc).copied() {
+                self.pending.push_back(Pending {
+                    stop: Stop {
+                        cpu: index,
+                        kind: StopKind::Breakpoint {
+                            hardware: point.hardware,
+                        },
+                    },
+                    cause: Cause::Breakpoint(point),
+                });
+            }
         }
-        if let Some((watched, addr)) = self.poll_watchpoints()? {
-            return Ok(Stop {
-                cpu: watched,
-                kind: StopKind::Watchpoint { addr },
-            });
+        self.poll_watchpoints();
+        // What this CPU's own instruction did comes first, and a polled
+        // watchpoint with it — a changed byte does not say who changed it.
+        // What another CPU did meanwhile is reported at the next resume: the
+        // client asked for this thread's step and is told it finished.
+        if let Some(stop) =
+            self.take_pending(|p| p.stop.cpu == cpu || matches!(p.cause, Cause::Polled { .. }))
+        {
+            return Ok(stop);
         }
         Ok(Stop {
             cpu,
@@ -2057,6 +2327,11 @@ impl DebugTarget for MachineTarget<'_> {
     }
 
     fn resume(&mut self) -> TargetResult<Option<Stop>> {
+        // A stop already owed to the client is this resume's answer, and
+        // nothing runs: see "One stop at a time".
+        if let Some(stop) = self.take_pending(|_| true) {
+            return Ok(Some(stop));
+        }
         // Nothing armed: run flat out. This is the case that matters for
         // "attach, look around, continue".
         if self.breakpoints.is_empty() && self.watchpoints.is_empty() {
@@ -2073,25 +2348,21 @@ impl DebugTarget for MachineTarget<'_> {
             // is for a breakpoint.
             if self.cpus.len() == 1 {
                 self.machine.run_until(deadline)?;
-                return Ok(self.access_stop());
+                self.collect_accesses();
+                return Ok(self.take_pending(|_| true));
             }
         }
         for _ in 0..FINE_TICKS {
             self.tick()?;
-            // Before the breakpoints: the access was made by the instruction
-            // that has just finished, and a breakpoint the core now stands
-            // on is the next one's.
-            if let Some(stop) = self.access_stop() {
+            // In this order, which is the order they are reported in. The
+            // accesses come before the breakpoints: an access was made by
+            // the instruction that has just finished, and a breakpoint the
+            // core now stands on is the next one's.
+            self.collect_accesses();
+            self.breakpoint_hits()?;
+            self.poll_watchpoints();
+            if let Some(stop) = self.take_pending(|_| true) {
                 return Ok(Some(stop));
-            }
-            if let Some(stop) = self.breakpoint_hit()? {
-                return Ok(Some(stop));
-            }
-            if let Some((cpu, addr)) = self.poll_watchpoints()? {
-                return Ok(Some(Stop {
-                    cpu,
-                    kind: StopKind::Watchpoint { addr },
-                }));
             }
         }
         Ok(None)
