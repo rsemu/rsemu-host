@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use crate::common::host::gdb::packet::{Event, Framer, frame};
 use crate::common::host::gdb::stub::Stub;
-use crate::common::host::gdb::{DebugTarget, MachineTarget, WatchKind};
+use crate::common::host::gdb::{DebugTarget, MachineTarget, MemKind, MemRegion, WatchKind};
 use crate::common::machine::{BuildOptions, Machine, build, catalog};
 use rsemu_core::Captured;
 use rsemu_core::clock::GlobalTime;
@@ -2357,13 +2357,38 @@ fn an_aarch32_watchpoint_under_the_mmu_is_on_the_virtual_address() {
     for part in ARM_PARTS {
         let (mut machine, core) = arm_a(part, "mmu");
         let mut gdb = arm_session(&mut machine);
+        // With the MMU off the addresses a client uses are the bus's, the
+        // core says so (`debug_translate` answers the identity, from
+        // `rsemu-cpu-arm` 0.4.20), and the map of the bus is offered: the
+        // board's one RAM, whole.
+        assert!(
+            gdb.ask("qSupported:swbreak+")
+                .contains("qXfer:memory-map:read+"),
+            "{part}"
+        );
+        assert_eq!(
+            gdb.target.memory_map(0).expect("a map with the MMU off"),
+            [MemRegion {
+                kind: MemKind::Ram,
+                start: 0,
+                length: 4 << 20,
+            }],
+            "{part}"
+        );
+        let xml = gdb.ask("qXfer:memory-map:read::0,400");
+        assert!(
+            xml.contains(r#"<memory type="ram" start="0x0" length="0x400000"/>"#),
+            "{part}: {xml}"
+        );
         arm_mmu_on(&mut gdb, &core);
         // As on the other paged cores, a map of the bus is not offered to a
         // client whose addresses are virtual.
         assert!(
             !gdb.ask("qSupported:swbreak+")
-                .contains("qXfer:memory-map:read+")
+                .contains("qXfer:memory-map:read+"),
+            "{part}"
         );
+        assert!(gdb.target.memory_map(0).is_err(), "{part}");
         let value = [0x78, 0x56, 0x34, 0x12];
         gdb.target
             .write_physical(0, ARM_PHYS, &value)

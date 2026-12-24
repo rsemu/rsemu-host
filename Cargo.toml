@@ -51,8 +51,10 @@ rsemu-bus = { version = "0.2", features = ["bus-usb"] }
 # tests/gdb_watch.rs sets `Z2`/`Z3`/`Z4` on: A64, x86, and from rsemu-cpu-arm
 # 0.4.18 the M-profile core (ARMv6-M and Armv8-M parts with it) and the
 # AArch32 A-profile one. `-vfp` is there because a Cortex-A9 does not
-# construct without its floating point.
-rsemu-cpu-arm = { version = "0.4.18", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
+# construct without its floating point. 0.4.20 is where that A-profile core
+# answers the identity from `debug_translate` while its MMU is off, which is
+# what tests/gdb_watch.rs asserts the memory map is offered for.
+rsemu-cpu-arm = { version = "0.4.20", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
 rsemu-cpu-x86 = { version = "0.4.9", features = ["cpu-x86"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
