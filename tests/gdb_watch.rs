@@ -16,6 +16,12 @@
 //!   word of a `PUSH` or `STM`, the frame an exception pushes, a variable
 //!   reached through its bit-band alias, ARM and Thumb state with the MMU
 //!   off and on, and a program counter with no Thumb bit in it;
+//! * the three **Arm** cores are stopped *before* the access, from
+//!   `rsemu-cpu-arm` 0.4.21, and the **x86** core after it. So the Arm
+//!   tests assert a program counter on the instruction, memory and
+//!   registers as they were, and a step from the stop that is that one
+//!   instruction and is not reported again; the x86 tests assert what they
+//!   always did; and "Two conventions" has both on one bus;
 //! * a **6502** reports nothing, so `Z2` is still a poll that sees a byte
 //!   change and `Z3`/`Z4` still get the empty reply.
 //!
@@ -291,13 +297,21 @@ fn an_a64_write_watchpoint_stops_on_a_store_of_the_same_value() {
     assert_eq!(gdb.ask("Z2,1008,8"), "OK");
     for round in 0..3 {
         assert_eq!(gdb.cont(), "T05thread:1;watch:1008;", "round {round}");
-        // The store is complete and nothing after it has run.
-        assert_eq!(gdb.pc(0), A64_BRANCH);
-        assert_eq!(cores[0].pc(), A64_BRANCH);
-        // And it changed nothing, which is why no poll could have seen it.
+        // The core is on the store, which it has not made: an A64 core is
+        // stopped before the access, as its own watchpoint exception is
+        // taken.
+        assert_eq!(gdb.pc(0), A64_STORE);
+        assert_eq!(cores[0].pc(), A64_STORE);
+        // It would change nothing, which is why no poll could have seen it.
         assert_eq!(gdb.peek(STORED, 8), [0u8; 8]);
         assert_eq!(gdb.ask("?"), "T05thread:1;watch:1008;");
     }
+    // A store that does change something has not changed it at the stop,
+    // and has one step later: the client compares the two for itself.
+    cores[0].set_x(6, 0x1122_3344_5566_7788);
+    assert_eq!(gdb.ask("vCont;s:1"), "T05thread:1;", "the store, once");
+    assert_eq!(gdb.pc(0), A64_BRANCH);
+    assert_eq!(gdb.ask("m1008,8"), "8877665544332211");
 
     // Removed, it stops nothing.
     assert_eq!(gdb.ask("z2,1008,8"), "OK");
@@ -314,7 +328,7 @@ fn an_a64_read_watchpoint_stops_on_the_load_and_not_on_the_store() {
     assert_eq!(gdb.ask("Z3,1000,8"), "OK");
     for _ in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
-        assert_eq!(gdb.pc(0), A64_STORE, "past the load, short of the store");
+        assert_eq!(gdb.pc(0), A64_LOAD, "on the load");
     }
     assert_eq!(gdb.ask("z3,1000,8"), "OK");
 
@@ -336,10 +350,11 @@ fn an_a64_access_watchpoint_stops_on_either() {
     assert_eq!(gdb.ask("Z4,1000,10"), "OK");
     // One range over both words: the load, then the store, then the load.
     assert_eq!(gdb.cont(), "T05thread:1;awatch:1000;");
-    assert_eq!(gdb.pc(0), A64_STORE);
+    assert_eq!(gdb.pc(0), A64_LOAD);
     assert_eq!(gdb.cont(), "T05thread:1;awatch:1008;");
-    assert_eq!(gdb.pc(0), A64_BRANCH);
+    assert_eq!(gdb.pc(0), A64_STORE);
     assert_eq!(gdb.cont(), "T05thread:1;awatch:1000;");
+    assert_eq!(gdb.pc(0), A64_LOAD);
     assert_eq!(gdb.ask("z4,1000,10"), "OK");
     gdb.runs_on(8);
 }
@@ -361,7 +376,7 @@ fn two_a64_watchpoints_are_armed_at_once_and_removed_one_at_a_time() {
     assert_eq!(gdb.ask("z3,1000,8"), "OK");
     for _ in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
-        assert_eq!(gdb.pc(0), A64_BRANCH);
+        assert_eq!(gdb.pc(0), A64_STORE);
     }
     // Removing a kind that was never set on that range removes nothing.
     assert_eq!(gdb.ask("z4,1008,8"), "OK");
@@ -391,36 +406,120 @@ fn an_a64_watchpoint_reports_an_address_inside_the_watched_range() {
 
 #[test]
 fn an_a64_watchpoint_is_reported_by_a_step_and_beside_a_breakpoint() {
-    let (mut machine, _cores) = a64(A64_BOARD, "step");
+    let (mut machine, cores) = a64(A64_BOARD, "step");
     let mut gdb = a64_session(&mut machine);
 
     assert_eq!(gdb.ask("Z4,1000,10"), "OK");
-    // `movz`, then the load: a step that makes the access says so.
-    let mut steps = 0;
-    let reply = loop {
-        let reply = gdb.ask("s");
-        steps += 1;
-        if reply != "T05thread:1;" {
-            break reply;
-        }
-        assert!(steps < 8, "the load never came");
-    };
-    assert_eq!(reply, "T05thread:1;awatch:1000;");
-    assert_eq!(gdb.pc(0), A64_STORE);
-    assert_eq!(gdb.ask("s"), "T05thread:1;awatch:1008;");
-    assert_eq!(gdb.pc(0), A64_BRANCH);
-    assert_eq!(gdb.ask("s"), "T05thread:1;", "the branch touches nothing");
+    // `movz`, and then the load: a step that comes to a watched access is
+    // stopped before it and says so, having executed nothing.
+    assert_eq!(gdb.ask("s"), "T05thread:1;", "`movz`");
     assert_eq!(gdb.pc(0), A64_LOAD);
+    for round in 0..2 {
+        let cycles = cores[0].cycles();
+        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:1000;", "round {round}");
+        assert_eq!(gdb.pc(0), A64_LOAD);
+        assert_eq!(cores[0].cycles(), cycles, "nothing was charged for it");
+        // The step from there is that instruction, once, and it is not
+        // reported a second time.
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the load");
+        assert_eq!(gdb.pc(0), A64_STORE);
+        assert!(cores[0].cycles() > cycles);
+        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:1008;");
+        assert_eq!(gdb.pc(0), A64_STORE);
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the store");
+        assert_eq!(gdb.pc(0), A64_BRANCH);
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the branch touches nothing");
+        assert_eq!(gdb.pc(0), A64_LOAD);
+    }
     assert_eq!(gdb.ask("z4,1000,10"), "OK");
 
     // A breakpoint and a watchpoint together: each stop is its own.
     assert_eq!(gdb.ask("Z2,1008,8"), "OK");
     assert_eq!(gdb.ask("Z0,4,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
-    assert_eq!(gdb.pc(0), A64_BRANCH);
+    assert_eq!(gdb.pc(0), A64_STORE);
     assert_eq!(gdb.cont(), "T05thread:1;");
     assert_eq!(gdb.pc(0), A64_LOAD, "the breakpoint on the load");
     assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
+    assert_eq!(gdb.ask("z0,4,4"), "OK");
+
+    // And both on the one instruction. The core arrives on the store and
+    // that is the breakpoint; resumed, it is refused the store and that is
+    // the watchpoint, from the same place; resumed again, it makes it.
+    assert_eq!(gdb.ask("Z0,8,4"), "OK");
+    for round in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;", "round {round}");
+        assert_eq!(gdb.pc(0), A64_STORE);
+        let cycles = cores[0].cycles();
+        assert_eq!(gdb.cont(), "T05thread:1;watch:1008;", "round {round}");
+        assert_eq!(gdb.pc(0), A64_STORE);
+        assert_eq!(cores[0].cycles(), cycles, "nothing ran in between");
+    }
+    // A step from the watchpoint stop does not report the breakpoint it is
+    // standing on either.
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), A64_BRANCH);
+}
+
+#[test]
+fn an_a64_pair_store_stopped_at_its_second_word_is_one_stop_and_is_made_whole() {
+    // Arm ARM C6.2 `STP` (signed offset, 64-bit), which stores two
+    // registers as two accesses:
+    //
+    //   00  d2820005  movz x5, #0x1000
+    //   04  a9001ca6  stp  x6, x7, [x5]    ; x6 to 0x1000, x7 to 0x1008
+    //   08  17ffffff  b    .-4
+    let (mut machine, cores) = a64(A64_BOARD, "stp");
+    let mut gdb = Session::new(&mut machine);
+    gdb.poke(0, &words(&[0xd282_0005, 0xa900_1ca6, 0x17ff_ffff]));
+    cores[0].set_x(6, 0x6666_6666_6666_6666);
+    cores[0].set_x(7, 0x7777_7777_7777_7777);
+
+    // A watchpoint on the second word. The core is stopped before that
+    // store with the first one made: it happened before the refusal and
+    // stands, as it does when a pair store faults at its second register.
+    assert_eq!(gdb.ask("Z2,1008,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
+    assert_eq!(gdb.pc(0), 0x04, "on the `stp`");
+    assert_eq!(gdb.ask("m1000,10"), "66666666666666660000000000000000");
+    // Resumed, the instruction is run from its start — the first word is
+    // stored again, which a changed register shows — and neither store is
+    // reported: the client was told about this instruction once.
+    cores[0].set_x(6, 0x1111_1111_1111_1111);
+    let cycles = cores[0].cycles();
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), 0x08);
+    assert_eq!(gdb.ask("m1000,10"), "11111111111111117777777777777777");
+    assert!(cores[0].cycles() > cycles);
+    // By `c`, one stop a trip round the loop and not two.
+    let mut last = gdb.target.machine().now();
+    for round in 0..3 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:1008;", "round {round}");
+        assert_eq!(gdb.pc(0), 0x04);
+        let now = gdb.target.machine().now();
+        assert!(now > last, "round {round}: each stop is a new trip");
+        last = now;
+    }
+    assert_eq!(gdb.ask("z2,1008,8"), "OK");
+
+    // One watchpoint over both words: refused at the first, with nothing
+    // stored, and let through whole.
+    gdb.poke(0x1000, &[0; 16]);
+    assert_eq!(gdb.ask("Z4,1000,10"), "OK");
+    // The core still stands on the `stp` the deleted watchpoint stopped it
+    // before, so this one's stop is from the same place.
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:1000;");
+    assert_eq!(gdb.pc(0), 0x04);
+    assert_eq!(gdb.ask("m1000,10"), "00000000000000000000000000000000");
+    let mut last = gdb.target.machine().now();
+    for round in 0..3 {
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:1000;", "round {round}");
+        assert_eq!(gdb.pc(0), 0x04);
+        let now = gdb.target.machine().now();
+        assert!(now > last, "round {round}: each stop is a new trip");
+        last = now;
+    }
+    assert_eq!(gdb.ask("m1000,10"), "11111111111111117777777777777777");
 }
 
 #[test]
@@ -435,18 +534,20 @@ fn a_watchpoint_on_a_shared_bus_is_armed_on_every_core_and_names_the_one_that_hi
     // Set on thread 1; only the second core ever loads from `0x2000`.
     assert_eq!(gdb.ask("Z3,2000,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:2;rwatch:2000;");
-    assert_eq!(gdb.pc(1), 0x108, "the second core is past its load");
-    assert_eq!(cores[1].pc(), 0x108);
+    assert_eq!(gdb.pc(1), 0x104, "the second core is on its load");
+    assert_eq!(cores[1].pc(), 0x104);
     // Every core is on the instruction: the machine was walked a tick at a
     // time, so the first has not run on by a quantum.
     assert!(gdb.pc(0) <= A64_BRANCH);
     assert_eq!(gdb.ask("qC"), "QC2", "the stop selects the thread it names");
 
-    // And the first core's own store, with the second still looping.
+    // And the first core's own store, with the second still looping: the
+    // watchpoint it was stopped for is gone, and it loads without it.
     assert_eq!(gdb.ask("z3,2000,8"), "OK");
     assert_eq!(gdb.ask("Z2,1008,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
-    assert_eq!(gdb.pc(0), A64_BRANCH);
+    assert_eq!(gdb.pc(0), A64_STORE);
+    assert_ne!(gdb.pc(1), 0x104, "the second core went on");
 }
 
 /// Run `machine` as a client that has said `c` does, for `slices` turns.
@@ -736,6 +837,10 @@ fn an_a64_watchpoint_under_the_mmu_is_on_the_virtual_address() {
     // `Z2` names the address the program uses, and the reply names it back.
     assert_eq!(gdb.ask("Z2,40000008,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:40000008;");
+    // Before the store: the core is on it and the bytes are as they were.
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(physical(&gdb, PHYS + 8, 8), [0u8; 8]);
+    assert_eq!(gdb.ask("s"), "T05thread:1;", "the store");
     assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
     // The store went where the tables put that address, and `m` reads it
     // back through them.
@@ -746,11 +851,16 @@ fn an_a64_watchpoint_under_the_mmu_is_on_the_virtual_address() {
     // `Z3` and `Z4` the same way.
     assert_eq!(gdb.ask("Z3,40000000,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;rwatch:40000000;");
-    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(gdb.pc(0), 0, "on the load");
     assert_eq!(gdb.ask("z3,40000000,8"), "OK");
     assert_eq!(gdb.ask("Z4,40000004,8"), "OK");
-    assert_eq!(gdb.cont(), "T05thread:1;awatch:40000008;");
+    // The core stands on the load the read watchpoint stopped it before,
+    // and that watchpoint is gone: the load is this one's now, and the
+    // store after it.
     assert_eq!(gdb.cont(), "T05thread:1;awatch:40000004;");
+    assert_eq!(gdb.pc(0), 0);
+    assert_eq!(gdb.cont(), "T05thread:1;awatch:40000008;");
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
     assert_eq!(gdb.ask("z4,40000004,8"), "OK");
 
     // An observed watchpoint follows the address and not the memory: the
@@ -775,6 +885,11 @@ fn an_a64_watchpoint_is_hit_by_an_access_that_crosses_into_its_page() {
     // A range that itself crosses the boundary, and starts inside the store.
     assert_eq!(gdb.ask("Z2,40000ffe,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:40000ffe;");
+    // Neither half has been written: the access is refused whole.
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(physical(&gdb, PHYS + 0xffc, 4), [0u8; 4]);
+    assert_eq!(physical(&gdb, PHYS_NEXT, 4), [0u8; 4]);
+    assert_eq!(gdb.ask("s"), "T05thread:1;", "the store");
     assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
     // The two halves of the store are in two physical pages that are not
     // neighbours, and a read through the tables joins them up again.
@@ -789,9 +904,14 @@ fn an_a64_watchpoint_is_hit_by_an_access_that_crosses_into_its_page() {
     assert_eq!(gdb.cont(), "T05thread:1;watch:40001000;");
     assert_eq!(gdb.ask("z2,40001000,2"), "OK");
     // One byte, which an access eight wide covers: the last the store writes.
+    // The core still stands on the store it was refused for the watchpoint
+    // that has just been deleted, and the one set in its place is owed the
+    // same store: no loop is run to get there.
+    let cycles = cores[0].cycles();
     assert_eq!(gdb.ask("Z4,40001003,1"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;awatch:40001003;");
-    assert_eq!(gdb.pc(0), A64_COPY_BRANCH, "the store, not the load");
+    assert_eq!(gdb.pc(0), A64_COPY_STORE, "the store, not the load");
+    assert_eq!(cores[0].cycles(), cycles);
     assert_eq!(gdb.ask("z4,40001003,1"), "OK");
     // And the byte after it is nobody's.
     assert_eq!(gdb.ask("Z4,40001004,4"), "OK");
@@ -818,7 +938,12 @@ fn an_a64_watchpoint_is_hit_through_a_tagged_pointer() {
     // hit, and reported as the address that was set.
     assert_eq!(gdb.ask("Z2,40000008,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:40000008;");
-    assert_eq!(gdb.pc(0), A64_COPY_BRANCH);
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(physical(&gdb, PHYS + 8, 8), [0u8; 8]);
+    // Continued with the watchpoint still in, the store is made — once —
+    // and the next stop is the next time round.
+    assert_eq!(gdb.cont(), "T05thread:1;watch:40000008;");
+    assert_eq!(gdb.pc(0), A64_COPY_STORE);
     assert_eq!(physical(&gdb, PHYS + 8, 8), value);
     assert_eq!(gdb.ask("z2,40000008,8"), "OK");
     gdb.runs_on(4);
@@ -827,7 +952,7 @@ fn an_a64_watchpoint_is_hit_through_a_tagged_pointer() {
     // the reply carries the tag the client used.
     assert_eq!(gdb.ask("Z3,1200000040000000,8"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;rwatch:1200000040000000;");
-    assert_eq!(gdb.pc(0), A64_COPY_STORE);
+    assert_eq!(gdb.pc(0), 0, "on the load");
     assert_eq!(gdb.ask("z3,1200000040000000,8"), "OK");
 
     // The tag is all that is ignored: the next doubleword is not watched.
@@ -863,103 +988,156 @@ fn a64_pair_session(machine: &mut Machine) -> Session<'_> {
 
 #[test]
 fn two_cores_that_stop_in_one_tick_are_reported_one_resume_apart() {
-    let (mut machine, _cores) = a64(A64_PAIR, "both");
+    let (mut machine, cores) = a64(A64_PAIR, "both");
     let mut gdb = a64_pair_session(&mut machine);
     assert_eq!(gdb.ask("Z3,1000,8"), "OK");
     assert_eq!(gdb.ask("Z3,2000,8"), "OK");
 
-    // Both loads retire in the same tick. Thread 1 is reported…
-    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    // Both loads come up in the same tick, and each core is stopped before
+    // its own. A core stopped that way closes the scheduling round where it
+    // stands, so the two are found one resume apart — in the order of the
+    // cores' turns, which is the scheduler's and not asserted — and the
+    // resume between them moves nothing: the one already reported is let
+    // through only when the machine really runs.
+    let first = gdb.cont();
     let here = place(&gdb);
-    assert_eq!(
-        here.1,
-        [A64_STORE, 0x108],
-        "both cores are past their loads"
-    );
-    assert_eq!(gdb.ask("qC"), "QC1");
-    // …and thread 2 at the next resume, with nothing having run.
-    assert_eq!(gdb.cont(), "T05thread:2;rwatch:2000;");
+    assert_eq!(here.1, [A64_LOAD, 0x104], "both cores are on their loads");
+    let cycles = [cores[0].cycles(), cores[1].cycles()];
+    let second = gdb.cont();
     assert_eq!(place(&gdb), here, "the second stop is the same instant");
-    assert_eq!(gdb.ask("qC"), "QC2");
-    assert_eq!(gdb.ask("?"), "T05thread:2;rwatch:2000;");
+    assert_eq!([cores[0].cycles(), cores[1].cycles()], cycles);
+    let mut replies = [first, second.clone()];
+    replies.sort();
+    assert_eq!(
+        replies,
+        ["T05thread:1;rwatch:1000;", "T05thread:2;rwatch:2000;"]
+    );
+    assert_eq!(gdb.ask("?"), second);
 
-    // Nothing is left over: the next resume runs, and the stop after it is
-    // a new access. The second core's loop is the shorter.
+    // Nothing is left over: the next resume runs, both loads are made, and
+    // the stop after it is a new access. The second core's loop is the
+    // shorter.
     assert_eq!(gdb.cont(), "T05thread:2;rwatch:2000;");
     assert!(place(&gdb).0 > here.0, "the machine ran");
+    assert_eq!(gdb.pc(1), 0x104);
+    assert!(cores[0].cycles() > cycles[0] && cores[1].cycles() > cycles[1]);
 }
 
 #[test]
-fn a_step_reports_its_own_thread_first_and_the_other_at_the_next_resume() {
-    let (mut machine, _cores) = a64(A64_PAIR, "step-both");
+fn a_step_that_another_core_is_stopped_in_reports_that_stop_and_then_happens() {
+    let (mut machine, cores) = a64(A64_PAIR, "step-both");
     let mut gdb = a64_pair_session(&mut machine);
     assert_eq!(gdb.ask("Z3,1000,8"), "OK");
     assert_eq!(gdb.ask("Z3,2000,8"), "OK");
 
-    // Thread 2 is stepped, so thread 2's access is the step's answer though
-    // thread 1 is the lower number.
+    // Thread 2 is stepped onto its load and is stopped before it.
     assert_eq!(gdb.ask("Hg2"), "OK");
     assert_eq!(gdb.ask("s"), "T05thread:2;", "`movz`");
-    assert_eq!(gdb.ask("s"), "T05thread:2;rwatch:2000;");
+    let mut replies = Vec::new();
     let here = place(&gdb);
-    // Thread 1's is owed, and the next resume of any kind pays it.
-    assert_eq!(gdb.ask("vCont;s:2"), "T05thread:1;rwatch:1000;");
-    assert_eq!(place(&gdb), here, "nothing was stepped");
-    // Now the step happens.
-    assert_eq!(gdb.ask("vCont;s:2"), "T05thread:2;");
+    assert_eq!(here.1, [A64_LOAD, 0x104]);
+    // The two steps after that are the two cores being refused their
+    // loads, whichever has its turn first: a step that finds another core
+    // stopped before an access, and has not itself finished, is answered
+    // with that stop. Neither moves anything.
+    for _ in 0..2 {
+        replies.push(gdb.ask("vCont;s:2"));
+        assert_eq!(place(&gdb), here, "nothing was stepped");
+    }
+    replies.sort();
     assert_eq!(
-        gdb.pc(1),
-        0x104,
-        "the second core's branch, back to its load"
+        replies,
+        ["T05thread:1;rwatch:1000;", "T05thread:2;rwatch:2000;"]
     );
+    // Now the step happens: thread 2's load, once, and not reported again.
+    let cycles = cores[1].cycles();
+    assert_eq!(gdb.ask("vCont;s:2"), "T05thread:2;");
+    assert_eq!(gdb.pc(1), 0x108, "the second core's branch");
+    assert!(cores[1].cycles() > cycles);
+    // Thread 1 was let through with it: every thread runs in a step.
+    assert_eq!(gdb.pc(0), A64_STORE);
 }
 
 #[test]
-fn a_watchpoint_removed_while_its_stop_is_pending_is_not_reported() {
+fn a_watchpoint_removed_while_its_core_is_stopped_before_it_is_not_reported() {
     for kind in ["z3", "z4"] {
         let (mut machine, _cores) = a64(A64_PAIR, kind);
         let mut gdb = a64_pair_session(&mut machine);
         // Thread 1's load is watched whichever kind is under test, and
         // thread 2's by the kind that is. (`z2` has a test of its own with
-        // a store behind it: the x86 string move below.)
+        // a store behind it, and a stop that is really queued: the x86
+        // string move below.)
         assert_eq!(gdb.ask("Z3,1000,8"), "OK");
         let watch = format!("{},2000,8", &kind[1..]);
         assert_eq!(gdb.ask(&format!("Z{watch}")), "OK");
 
-        assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+        // Whichever core is stopped first, thread 2's watchpoint goes
+        // before the next resume: with its stop told, or with the core
+        // about to be refused its load.
+        let first = gdb.cont();
         let here = place(&gdb);
-        // Removed with its stop still queued.
         assert_eq!(gdb.ask(&format!("z{watch}")), "OK");
-        // The next stop is thread 1's next load, three instructions on, and
-        // not the one that was owed to a watchpoint that no longer exists.
-        assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;", "{kind}");
-        assert!(place(&gdb).0 > here.0, "{kind}: the machine ran");
+        if first == "T05thread:1;rwatch:1000;" {
+            // Thread 2 loads unwatched, and the next stop is thread 1's
+            // next load, three instructions on.
+            assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;", "{kind}");
+            assert!(place(&gdb).0 > here.0, "{kind}: the machine ran");
+        } else {
+            // Thread 2 was told, and is not passed through an instruction
+            // on behalf of a watchpoint that no longer exists: it just
+            // runs. Thread 1 is refused its load as that happens.
+            let name = if kind == "z3" { "rwatch" } else { "awatch" };
+            assert_eq!(first, format!("T05thread:2;{name}:2000;"));
+            assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;", "{kind}");
+            assert_eq!(place(&gdb), here, "{kind}");
+            assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;", "{kind}");
+            assert!(place(&gdb).0 > here.0, "{kind}: the machine ran");
+        }
+        assert_ne!(gdb.pc(1), 0x104, "{kind}: thread 2 went on unwatched");
         assert_eq!(gdb.ask("z3,1000,8"), "OK");
         gdb.runs_on(4);
     }
 }
 
 #[test]
-fn a_pending_stop_survives_its_watchpoint_being_taken_out_and_put_back() {
+fn a_stop_before_an_access_survives_its_watchpoint_being_taken_out_and_put_back() {
     // What a client does around every stop: remove everything it inserted,
     // look around, and insert it again before resuming.
-    let (mut machine, _cores) = a64(A64_PAIR, "reinsert");
+    let (mut machine, cores) = a64(A64_PAIR, "reinsert");
     let mut gdb = a64_pair_session(&mut machine);
     assert_eq!(gdb.ask("Z3,1000,8"), "OK");
     assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+    let around = |gdb: &mut Session<'_>| {
+        assert_eq!(gdb.ask("z3,1000,8"), "OK");
+        assert_eq!(gdb.ask("z4,2000,8"), "OK");
+        assert_eq!(gdb.ask("m2000,8"), "0000000000000000");
+        assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+        assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+    };
 
-    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    let first = gdb.cont();
     let here = place(&gdb);
-    assert_eq!(gdb.ask("z3,1000,8"), "OK");
-    assert_eq!(gdb.ask("z4,2000,8"), "OK");
-    assert_eq!(gdb.ask("m2000,8"), "0000000000000000");
-    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
-    assert_eq!(gdb.ask("Z4,2000,8"), "OK");
+    around(&mut gdb);
+    let second = gdb.cont();
+    assert_eq!(place(&gdb), here, "the other core's stop, not a new one");
+    let mut replies = [first, second];
+    replies.sort();
+    assert_eq!(
+        replies,
+        ["T05thread:1;rwatch:1000;", "T05thread:2;awatch:2000;"]
+    );
+    // Both cores were told, both watchpoints went and came back, and both
+    // cores are let through the one instruction each was stopped on: the
+    // loads are made once and are not reported again.
+    around(&mut gdb);
+    let cycles = [cores[0].cycles(), cores[1].cycles()];
     assert_eq!(gdb.cont(), "T05thread:2;awatch:2000;");
-    assert_eq!(place(&gdb), here, "the stop that was owed, not a new one");
+    assert!(place(&gdb).0 > here.0, "the machine ran");
+    assert_eq!(place(&gdb).1[1], 0x104, "round its loop to the load again");
+    assert!(cores[0].cycles() > cycles[0]);
 
-    // And once the client has gone, nothing is owed to anybody.
-    assert_eq!(gdb.cont(), "T05thread:2;awatch:2000;");
+    // And once the client has gone, nothing is owed to anybody and nothing
+    // is refused.
     gdb.target.client_gone();
     free_run(&mut gdb.target, 2);
 }
@@ -975,7 +1153,11 @@ fn a_breakpoint_reached_in_the_tick_of_a_watchpoint_is_reported_after_it() {
 
     assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
     let here = place(&gdb);
-    assert_eq!(here.1, [A64_STORE, 0x108]);
+    assert_eq!(
+        here.1,
+        [A64_LOAD, 0x108],
+        "one on its load, one past its own"
+    );
     // The second core is standing on its breakpoint, which a resume would
     // otherwise take for one it had already been told about.
     assert_eq!(gdb.cont(), "T05thread:2;");
@@ -1024,6 +1206,277 @@ fn a_breakpoint_reached_in_the_tick_of_a_watchpoint_is_reported_after_it() {
     assert_eq!(gdb.cont(), "T05thread:1;");
     assert_eq!(gdb.pc(0), A64_BRANCH);
     assert!(place(&gdb).0 > here.0, "the machine ran");
+}
+
+// ---------------------------------------------------------------------------
+// Two conventions
+// ---------------------------------------------------------------------------
+
+/// What `Device::access_refuse_kinds` answers for each device that reports
+/// accesses at all.
+fn refusable(machine: &Machine) -> Vec<AccessKinds> {
+    machine
+        .devices()
+        .iter()
+        .filter(|entry| !entry.device().access_watch_kinds().is_empty())
+        .map(|entry| entry.device().access_refuse_kinds())
+        .collect()
+}
+
+#[test]
+fn which_cores_can_be_stopped_before_an_access_is_asked_of_each() {
+    // What the tests in this file rest on: the three Arm cores say they can
+    // refuse an access and are stopped before it, and the x86 core says it
+    // cannot and is stopped after.
+    let (a64_machine, _) = a64(A64_BOARD, "refuse");
+    assert_eq!(refusable(&a64_machine), [AccessKinds::ALL]);
+    for part in ["cortex-m0", "cortex-m4", "cortex-m33"] {
+        let (m, _) = arm_m(&format!("part = \"{part}\""), "", "refuse");
+        assert_eq!(refusable(&m), [AccessKinds::ALL], "{part}");
+    }
+    for part in ARM_PARTS {
+        let (a, _) = arm_a(part, "refuse");
+        assert_eq!(refusable(&a), [AccessKinds::ALL], "{part}");
+    }
+    assert_eq!(refusable(&x86("refuse")), [AccessKinds::NONE]);
+}
+
+/// An A64 core and an x86 core on one bus.
+const MIXED_BOARD: &str = r#"
+machine "gdb-watch-mixed" {
+  osc cpu = 100000000 Hz
+  space mem { width = 64, unassigned = read-as-ones }
+  object cpu0 "cpu.arm.a64" {
+    clock  = cpu
+    space  = mem
+    cpu    = "cortex-a53"
+    reset  = 0x00000000
+  }
+  object cpu1 "cpu.x86" {
+    clock   = cpu
+    space   = mem
+    variant = "x86-64"
+  }
+  object dram "ram" { size = 1M }
+  object high "ram" { size = 64K }
+  map mem 0x00000000 size 1M  = dram
+  map mem 0xffff0000 size 64K = high
+}
+"#;
+
+/// Where the x86 core of [`MIXED_BOARD`] and of [`X86_PAIR`] runs its loop.
+const X86_SHARED: u64 = 0x3000;
+/// At its reset vector: `jmp far 0000:3000`.
+const X86_SHARED_RESET: [u8; 5] = [0xea, 0x00, 0x30, 0x00, 0x00];
+/// [`X86_LOOP`] on the words [`A64_LOOP`] uses:
+///
+/// ```text
+///   3000  a1 00 10   mov ax, [0x1000]
+///   3003  a3 08 10   mov [0x1008], ax
+///   3006  eb f8      jmp 0x3000
+/// ```
+const X86_SHARED_LOOP: [u8; 8] = [0xa1, 0x00, 0x10, 0xa3, 0x08, 0x10, 0xeb, 0xf8];
+
+#[test]
+fn a_bus_with_both_kinds_of_core_stops_each_by_its_own_convention() {
+    let (mut machine, cores) = a64(MIXED_BOARD, "mixed");
+    assert_eq!(
+        refusable(&machine),
+        [AccessKinds::ALL, AccessKinds::NONE],
+        "the A64 core can be stopped before an access and the x86 core cannot"
+    );
+    let mut gdb = Session::new(&mut machine);
+    assert_eq!(gdb.target.cpu_count(), 2);
+    gdb.poke(0xffff_fff0, &X86_SHARED_RESET);
+    gdb.poke(X86_SHARED, &X86_SHARED_LOOP);
+    // `b .` for the A64 core while the x86 core leaves its reset vector.
+    gdb.poke(0, &words(&[0x1400_0000]));
+    assert_eq!(gdb.ask("Hg2"), "OK");
+    for _ in 0..8 {
+        if gdb.pc(1) == X86_SHARED {
+            break;
+        }
+        assert_eq!(gdb.ask("s"), "T05thread:2;");
+    }
+    assert_eq!(gdb.pc(1), X86_SHARED);
+    gdb.poke(0, &words(&A64_LOOP));
+    cores[0].set_pc(0);
+    assert_eq!(gdb.ask("Hg1"), "OK");
+
+    // One watchpoint, on the word both cores store to. It is the memory's:
+    // set once, armed on both, each core's hit reported the way that core
+    // stops — the A64 core on its store, which it has not made, and the x86
+    // core past its store, which it has. (An instruction of the x86 core's
+    // takes several times the ticks one of the other's does, so its stops
+    // are the fewer.)
+    assert_eq!(gdb.ask("Z2,1008,2"), "OK");
+    let (mut before, mut after) = (0, 0);
+    for _ in 0..60 {
+        match gdb.cont().as_str() {
+            "T05thread:1;watch:1008;" => {
+                assert_eq!(gdb.pc(0), A64_STORE, "on the store");
+                before += 1;
+            }
+            "T05thread:2;watch:1008;" => {
+                assert_eq!(gdb.pc(1), X86_SHARED + 6, "past the store");
+                after += 1;
+            }
+            other => panic!("{other}"),
+        }
+        // What a client does around a stop.
+        assert_eq!(gdb.ask("z2,1008,2"), "OK");
+        assert_eq!(gdb.ask("Z2,1008,2"), "OK");
+    }
+    assert!(before >= 20 && after >= 3, "{before} before, {after} after");
+
+    // A read watchpoint the same, by single steps of the A64 core: its own
+    // load is reported before it is made and then stepped, once; the x86
+    // core's, made while the other was being stepped, is told at the resume
+    // after with that core past it.
+    assert_eq!(gdb.ask("z2,1008,2"), "OK");
+    assert_eq!(gdb.ask("Z3,1000,2"), "OK");
+    let (mut before, mut after) = (0, 0);
+    for _ in 0..160 {
+        let cycles = cores[0].cycles();
+        match gdb.ask("vCont;s:1").as_str() {
+            "T05thread:1;" => assert!(cores[0].cycles() > cycles, "a step is a step"),
+            "T05thread:1;rwatch:1000;" => {
+                assert_eq!(gdb.pc(0), A64_LOAD, "on the load");
+                assert_eq!(cores[0].cycles(), cycles);
+                before += 1;
+            }
+            "T05thread:2;rwatch:1000;" => {
+                assert_eq!(gdb.pc(1), X86_SHARED + 3, "past the load");
+                after += 1;
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert!(before >= 20 && after >= 2, "{before} before, {after} after");
+}
+
+/// Two x86 cores on one bus: the convention that stops after the access,
+/// twice over.
+const X86_PAIR: &str = r#"
+machine "gdb-watch-x86-pair" {
+  osc cpu = 100000000 Hz
+  space mem { width = 64, unassigned = read-as-ones }
+  object cpu0 "cpu.x86" {
+    clock   = cpu
+    space   = mem
+    variant = "x86-64"
+  }
+  object cpu1 "cpu.x86" {
+    clock   = cpu
+    space   = mem
+    variant = "x86-64"
+  }
+  object dram "ram" { size = 1M }
+  object high "ram" { size = 64K }
+  map mem 0x00000000 size 1M  = dram
+  map mem 0xffff0000 size 64K = high
+}
+"#;
+
+#[test]
+fn two_cores_that_stop_after_an_access_in_one_tick_are_both_queued() {
+    // What the A64 pair above asserted while an A64 core was stopped after
+    // its access, kept on the cores that still are: both make the access in
+    // one tick, both stops are queued, and they are told a resume apart
+    // with nothing run in between — thread order, the stepped thread first.
+    let options = catalog::build_options().expect("the catalog agrees with itself");
+    let registry = catalog::registry().expect("a registry");
+    for stepped in [false, true] {
+        let mut machine = build("gdb-watch-x86.pair", X86_PAIR, &registry, &options)
+            .unwrap_or_else(|e| panic!("the x86 pair does not realize: {e}"));
+        let mut gdb = Session::new(&mut machine);
+        assert_eq!(gdb.target.cpu_count(), 2);
+        gdb.poke(0xffff_fff0, &X86_SHARED_RESET);
+        gdb.poke(X86_SHARED, &X86_SHARED_LOOP);
+        // Both cores run the same code from the same reset, in step.
+        for _ in 0..8 {
+            if gdb.pc(0) == X86_SHARED {
+                break;
+            }
+            assert_eq!(gdb.ask("s"), "T05thread:1;");
+        }
+        assert_eq!(place(&gdb).1, [X86_SHARED, X86_SHARED]);
+
+        assert_eq!(gdb.ask("Z3,1000,2"), "OK");
+        let (first, second) = if stepped {
+            assert_eq!(gdb.ask("Hg2"), "OK");
+            (gdb.ask("vCont;s:2"), gdb.ask("vCont;s:2"))
+        } else {
+            (gdb.cont(), gdb.cont())
+        };
+        let here = place(&gdb);
+        assert_eq!(
+            here.1,
+            [X86_SHARED + 3, X86_SHARED + 3],
+            "both past the load"
+        );
+        if stepped {
+            assert_eq!(first, "T05thread:2;rwatch:1000;", "its own thread first");
+            assert_eq!(second, "T05thread:1;rwatch:1000;");
+        } else {
+            assert_eq!(first, "T05thread:1;rwatch:1000;");
+            assert_eq!(second, "T05thread:2;rwatch:1000;");
+        }
+        // Nothing is left over, and nothing is passed through: the next
+        // resume runs to the next load.
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+        assert!(place(&gdb).0 > here.0, "the machine ran");
+    }
+}
+
+#[test]
+fn a_core_moved_off_the_instruction_it_was_stopped_before_is_not_let_through_another() {
+    let (mut machine, cores) = a64(A64_BOARD, "moved");
+    let mut gdb = a64_session(&mut machine);
+    let pc = gdb.target.arch(0).expect("an arch").pc;
+    let set_pc = |gdb: &mut Session<'_>, to: u64| {
+        let value: String = to
+            .to_le_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(gdb.ask(&format!("P{pc:x}={value}")), "OK");
+    };
+
+    assert_eq!(gdb.ask("Z2,1008,8"), "OK");
+    assert_eq!(gdb.ask("Z3,1000,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    assert_eq!(gdb.pc(0), A64_LOAD);
+    // The client moves the core onto the store instead. The instruction it
+    // was told about is not going to run, and the one it stands on now is
+    // owed its own stop: nothing is passed.
+    set_pc(&mut gdb, A64_STORE);
+    assert_eq!(gdb.cont(), "T05thread:1;watch:1008;");
+    assert_eq!(gdb.pc(0), A64_STORE);
+    // Moved back onto the load, a step is refused it again and the next
+    // makes it.
+    set_pc(&mut gdb, A64_LOAD);
+    assert_eq!(gdb.ask("s"), "T05thread:1;rwatch:1000;");
+    assert_eq!(gdb.pc(0), A64_LOAD);
+    // Writing registers and memory at a stop — the same program counter, a
+    // word nobody watches — reloads the core and loses nothing: the load is
+    // made once and not reported again.
+    set_pc(&mut gdb, A64_LOAD);
+    assert_eq!(gdb.ask("M3000,2:beef"), "OK");
+    let cycles = cores[0].cycles();
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), A64_STORE);
+    assert!(cores[0].cycles() > cycles);
+    // Stepped onto the store, with the store's watchpoint deleted while the
+    // core stands refused: it runs, unreported.
+    assert_eq!(gdb.ask("s"), "T05thread:1;watch:1008;");
+    assert_eq!(gdb.ask("z2,1008,8"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;rwatch:1000;");
+    assert_eq!(gdb.pc(0), A64_LOAD);
+    // A client that goes away leaves nothing refusing and nothing passed.
+    gdb.target.client_gone();
+    free_run(&mut gdb.target, 2);
+    assert!(gdb.target.machine_mut().take_access_stops().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,10 +1996,11 @@ fn a_cortex_m_core_serves_write_read_and_access_watchpoints() {
     assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
     for round in 0..3 {
         assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;", "round {round}");
-        // The program counter is the next instruction's address, with no
-        // Thumb bit in it: the bit is `xPSR.T` and not part of `pc`.
-        assert_eq!(gdb.pc(0), M_CODE + 4, "past the store");
-        assert_eq!(u64::from(core.pc()), M_CODE + 4);
+        // The program counter is the instruction's address — the store has
+        // not been made — with no Thumb bit in it: the bit is `xPSR.T` and
+        // not part of `pc`.
+        assert_eq!(gdb.pc(0), M_CODE + 2, "on the store");
+        assert_eq!(u64::from(core.pc()), M_CODE + 2);
         assert_eq!(gdb.peek(0x2000_0004, 4), [0u8; 4]);
         assert_eq!(gdb.ask("?"), "T05thread:1;watch:20000004;");
     }
@@ -1558,7 +2012,7 @@ fn a_cortex_m_core_serves_write_read_and_access_watchpoints() {
     assert_eq!(gdb.ask("Z3,20000004,4"), "OK");
     for _ in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000000;");
-        assert_eq!(gdb.pc(0), M_CODE + 2, "past the load");
+        assert_eq!(gdb.pc(0), M_CODE, "on the load");
     }
     assert_eq!(gdb.ask("z3,20000000,4"), "OK");
     assert_eq!(gdb.ask("z3,20000004,4"), "OK");
@@ -1580,8 +2034,8 @@ fn a_cortex_m_core_serves_write_read_and_access_watchpoints() {
     assert_eq!(
         seen,
         vec![
-            (String::from("T05thread:1;awatch:20000000;"), M_CODE + 2),
-            (String::from("T05thread:1;awatch:20000004;"), M_CODE + 4),
+            (String::from("T05thread:1;awatch:20000000;"), M_CODE),
+            (String::from("T05thread:1;awatch:20000004;"), M_CODE + 2),
         ]
     );
     assert_eq!(gdb.ask("z4,20000000,8"), "OK");
@@ -1589,31 +2043,45 @@ fn a_cortex_m_core_serves_write_read_and_access_watchpoints() {
     // One byte of the stored word is told as the byte that was asked about.
     assert_eq!(gdb.ask("Z2,20000006,1"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000006;");
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2);
     assert_eq!(gdb.ask("z2,20000006,1"), "OK");
 
-    // By single steps from that stop, which is what a client whose
-    // architecture expects a watchpoint to be reported before the access
-    // does next: one instruction a step, the step that makes an access says
-    // so, and the branch says nothing.
+    // By single steps, which is what a client does from a watchpoint its
+    // architecture reports before the access: a step that comes to a
+    // watched access is stopped before it and says so, the step after is
+    // that instruction and says nothing, and nor does the branch. The core
+    // begins on the store the watchpoint just deleted stopped it before,
+    // which is this watchpoint's now.
     assert_eq!(gdb.ask("Z4,20000000,8"), "OK");
     for _ in 0..2 {
+        let cycles = core.cycles();
+        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:20000004;");
+        assert_eq!(gdb.pc(0), M_CODE + 2);
+        assert_eq!(core.cycles(), cycles, "nothing was executed");
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the store");
+        assert_eq!(gdb.pc(0), M_CODE + 4);
         assert_eq!(gdb.ask("s"), "T05thread:1;", "the branch");
         assert_eq!(gdb.pc(0), M_CODE);
         assert_eq!(gdb.ask("s"), "T05thread:1;awatch:20000000;");
+        assert_eq!(gdb.pc(0), M_CODE);
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "the load");
         assert_eq!(gdb.pc(0), M_CODE + 2);
-        assert_eq!(gdb.ask("s"), "T05thread:1;awatch:20000004;");
-        assert_eq!(gdb.pc(0), M_CODE + 4);
     }
     assert_eq!(gdb.ask("z4,20000000,8"), "OK");
-    // A breakpoint beside a watchpoint: an address with no Thumb bit, and
-    // each stop its own.
+    // A breakpoint and a watchpoint on the one instruction, which the core
+    // is standing on: an address with no Thumb bit, and each stop its own.
+    // The watchpoint first, because the core is already there; then, each
+    // time round, the breakpoint on arriving and the watchpoint on going on.
     assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
     assert_eq!(gdb.ask("Z1,1002,2"), "OK");
-    assert_eq!(gdb.cont(), "T05thread:1;");
-    assert_eq!(gdb.pc(0), M_CODE + 2, "the breakpoint on the store");
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "the breakpoint on the store");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
+        assert_eq!(gdb.pc(0), M_CODE + 2);
+    }
     assert_eq!(gdb.ask("z1,1002,2"), "OK");
     assert_eq!(gdb.ask("z2,20000004,4"), "OK");
 
@@ -1638,15 +2106,19 @@ fn an_armv6m_and_an_armv8m_part_are_observed_as_a_cortex_m4_is() {
 
         assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
         assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;", "{part}");
-        assert_eq!(gdb.pc(0), M_CODE + 4, "{part}");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "{part}: on the store");
         assert_eq!(gdb.ask("z2,20000004,4"), "OK");
         assert_eq!(gdb.ask("Z3,20000000,4"), "OK");
         assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000000;", "{part}");
-        assert_eq!(gdb.pc(0), M_CODE + 2, "{part}");
+        assert_eq!(gdb.pc(0), M_CODE, "{part}: on the load");
         assert_eq!(gdb.ask("z3,20000000,4"), "OK");
+        // The load the core stands on is this watchpoint's too, and then
+        // the store.
         assert_eq!(gdb.ask("Z4,20000002,4"), "OK");
-        assert_eq!(gdb.cont(), "T05thread:1;awatch:20000004;", "{part}");
         assert_eq!(gdb.cont(), "T05thread:1;awatch:20000002;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE, "{part}");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:20000004;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "{part}");
         assert_eq!(gdb.ask("z4,20000002,4"), "OK");
         gdb.runs_on(4);
     }
@@ -1700,10 +2172,10 @@ fn a_step_after_a_free_run_is_one_instruction() {
         assert!(deferred, "{mode}: no slice ended inside a round");
         // The same with a watchpoint armed for the run, which is the run
         // that returns on the instruction: the step after its stop is the
-        // branch.
+        // store.
         assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
         assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
-        assert_eq!(gdb.pc(0), M_CODE + 4, "{mode}");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "{mode}");
         assert_eq!(gdb.ask("z2,20000004,4"), "OK");
         for _ in 0..7 {
             let (pc, cycles) = (gdb.pc(0), core.cycles());
@@ -1751,7 +2223,7 @@ fn a_watched_access_met_while_settling_is_what_the_client_is_told() {
         .on_event(Event::Interrupt, &mut gdb.target, &mut out);
     let cycles = core.cycles();
     assert_eq!(gdb.run(1).as_deref(), Some("T05thread:1;watch:20000004;"));
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2);
     assert!(
         core.cycles() - cycles <= 6,
         "the first store, and no further"
@@ -1767,11 +2239,11 @@ fn a_watched_access_met_while_settling_is_what_the_client_is_told() {
     // A step from there carries on settling and is stopped the same way,
     // by the next store and not after one instruction.
     assert_eq!(gdb.ask("s"), "T05thread:1;watch:20000004;");
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2);
     assert!(gdb.target.machine().deferred() < left);
     // So is a continue, which with a watchpoint only is a free run.
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2);
     // With the watchpoint gone the step settles what is left and then
     // steps; after it the machine is level and a step is an instruction.
     assert_eq!(gdb.ask("z2,20000004,4"), "OK");
@@ -1824,27 +2296,56 @@ fn a_cortex_m_watchpoint_is_hit_by_one_word_of_a_push_and_of_a_store_multiple() 
 
     // The second word a `PUSH` writes, and not the first.
     assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
-    for _ in 0..2 {
+    assert_eq!(gdb.ask("m200000f8,8"), "0000000000000000");
+    for round in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;watch:200000fc;");
-        // The whole instruction is complete: both words are on the stack.
-        assert_eq!(gdb.pc(0), M_CODE + 2);
-        assert_eq!(core.reg(13), M_STACK - 8);
-        assert_eq!(gdb.ask("m200000f8,8"), "1111111122222222");
+        // The core is on the `PUSH`, refused its second word. The first is
+        // on the stack — it was stored before the refusal, and stands, as
+        // it does when a multiple store faults part way — and the stack
+        // pointer has not moved.
+        assert_eq!(gdb.pc(0), M_CODE, "round {round}");
+        assert_eq!(core.reg(13), M_STACK);
+        assert_eq!(
+            gdb.ask("m200000f8,8"),
+            if round == 0 {
+                "1111111100000000"
+            } else {
+                "1111111122222222"
+            }
+        );
+        // Stepped, the whole instruction is made — the first word again —
+        // and it is one step, reported once.
+        if round == 0 {
+            assert_eq!(gdb.ask("s"), "T05thread:1;");
+            assert_eq!(gdb.pc(0), M_CODE + 2);
+            assert_eq!(core.reg(13), M_STACK - 8);
+            assert_eq!(gdb.ask("m200000f8,8"), "1111111122222222");
+        }
     }
     assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
     // The first word the `POP` reads.
     assert_eq!(gdb.ask("Z3,200000f8,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;rwatch:200000f8;");
-    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert_eq!(gdb.pc(0), M_CODE + 2, "on the `POP`");
+    assert_eq!(core.reg(13), M_STACK - 8);
     assert_eq!(gdb.ask("z3,200000f8,4"), "OK");
-    // The second word of the `STM`, and then one byte of it.
+    // The second word of the `STM`: the first is stored and the base
+    // register is not written back.
+    gdb.poke(0x2000_0010, &[0; 8]);
     assert_eq!(gdb.ask("Z2,20000014,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000014;");
+    assert_eq!(gdb.pc(0), M_CODE + 4, "on the `STM`");
+    assert_eq!(core.reg(0), M_DATA + 0x10);
+    assert_eq!(gdb.ask("m20000010,8"), "1111111100000000");
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
     assert_eq!(gdb.pc(0), M_CODE + 6);
+    assert_eq!(core.reg(0), M_DATA + 0x18);
     assert_eq!(gdb.ask("m20000010,8"), "1111111122222222");
     assert_eq!(gdb.ask("z2,20000014,4"), "OK");
+    // And then one byte of it.
     assert_eq!(gdb.ask("Z2,20000016,1"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000016;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
     assert_eq!(gdb.ask("z2,20000016,1"), "OK");
     // The words either side of each are not written.
     assert_eq!(gdb.ask("Z4,200000f0,8"), "OK");
@@ -1855,8 +2356,9 @@ fn a_cortex_m_watchpoint_is_hit_by_one_word_of_a_push_and_of_a_store_multiple() 
         assert_eq!(gdb.ask(&format!("z4,{range}")), "OK");
     }
 
-    // One watchpoint over both words of the push: its two stores are one
-    // stop, and the pop's two loads are the next.
+    // One watchpoint over both words of the push: the core is stopped
+    // before the first, and let through the instruction it makes both, so
+    // the push is one stop and the pop — two loads — is the next.
     assert_eq!(gdb.ask("Z4,200000f8,8"), "OK");
     let mut seen = Vec::new();
     for _ in 0..4 {
@@ -1866,7 +2368,7 @@ fn a_cortex_m_watchpoint_is_hit_by_one_word_of_a_push_and_of_a_store_multiple() 
     assert_ne!(seen[0], seen[1]);
     assert_eq!(seen[..2], seen[2..]);
     seen.sort_unstable();
-    assert_eq!(seen, [M_CODE + 2, M_CODE + 2, M_CODE + 4, M_CODE + 4]);
+    assert_eq!(seen, [M_CODE, M_CODE, M_CODE + 2, M_CODE + 2]);
 }
 
 #[test]
@@ -1886,25 +2388,43 @@ fn a_cortex_m_watchpoint_is_hit_by_the_frame_an_exception_pushes() {
     for _ in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;");
         // The instruction that made the access is the `svc`, and it is
-        // complete: the exception is taken and the handler is next.
+        // complete: the exception is taken and the handler is next. This
+        // is the one stop of this core's that comes after the access: an
+        // exception entry is not an instruction the core can be stopped
+        // short of, so its frame is pushed and then reported.
         assert_eq!(gdb.pc(0), M_HANDLER);
         assert_eq!(u64::from(core.pc()), M_HANDLER);
         assert_eq!(core.reg(13), M_STACK - 32);
         assert_eq!(gdb.ask("m200000f8,4"), "02100000", "the return address");
     }
     assert_eq!(gdb.ask("z2,200000f8,4"), "OK");
-    // The return pops the frame, which is a load of every word of it.
+    // The return pops the frame, which is a load of every word of it —
+    // and the returning instruction's own access, so the core is stopped
+    // before it: on the `bx lr`, still in the handler.
     assert_eq!(gdb.ask("Z3,200000f8,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;rwatch:200000f8;");
+    assert_eq!(gdb.pc(0), M_HANDLER, "on the return");
+    assert_eq!(core.reg(13), M_STACK - 32);
+    assert_eq!(gdb.ask("s"), "T05thread:1;", "the return, once");
     assert_eq!(gdb.pc(0), M_CODE + 2, "back where the frame said");
     assert_eq!(core.reg(13), M_STACK);
     assert_eq!(gdb.ask("z3,200000f8,4"), "OK");
     // A watchpoint over the whole frame is one stop for the entry and one
-    // for the return, not eight of each.
+    // for the return, not eight of each: the entry's after it, with the
+    // handler next, and the return's before it, from the same place and
+    // with nothing run in between.
     assert_eq!(gdb.ask("Z4,200000e0,20"), "OK");
-    assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
-    assert_eq!(gdb.pc(0), M_HANDLER);
-    assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
+        assert_eq!(gdb.pc(0), M_HANDLER);
+        assert_eq!(gdb.ask("m200000f8,4"), "02100000", "the frame is pushed");
+        let cycles = core.cycles();
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:200000e0;");
+        assert_eq!(gdb.pc(0), M_HANDLER);
+        assert_eq!(core.cycles(), cycles, "the return has not been made");
+        assert_eq!(core.reg(13), M_STACK - 32);
+    }
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
     assert_eq!(gdb.pc(0), M_CODE + 2);
     assert_eq!(gdb.ask("z4,200000e0,20"), "OK");
     // The word below the frame is not part of it.
@@ -1976,15 +2496,18 @@ fn a_watchpoint_on_a_variable_is_hit_through_its_bit_band_alias() {
     // the alias; the client is told the byte of its variable that holds
     // the bit.
     assert_eq!(gdb.ask("Z2,20000020,4"), "OK");
-    for _ in 0..2 {
-        assert_eq!(gdb.cont(), "T05thread:1;watch:20000021;");
-        assert_eq!(gdb.pc(0), M_CODE + 2, "past the store");
-        assert_eq!(
-            gdb.ask("m20000020,4"),
-            "00080000",
-            "bit 3 of the second byte"
-        );
-    }
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000021;");
+    assert_eq!(gdb.pc(0), M_CODE, "on the store");
+    assert_eq!(gdb.ask("m20000020,4"), "00000000", "which is not made");
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(
+        gdb.ask("m20000020,4"),
+        "00080000",
+        "bit 3 of the second byte"
+    );
+    assert_eq!(gdb.cont(), "T05thread:1;watch:20000021;");
+    assert_eq!(gdb.pc(0), M_CODE, "and the next time round");
     assert_eq!(gdb.ask("z2,20000020,4"), "OK");
     gdb.runs_on(8);
 
@@ -1993,7 +2516,9 @@ fn a_watchpoint_on_a_variable_is_hit_through_its_bit_band_alias() {
     assert_eq!(gdb.ask("Z3,20000021,1"), "OK");
     for _ in 0..2 {
         assert_eq!(gdb.cont(), "T05thread:1;rwatch:20000021;");
-        assert_eq!(gdb.pc(0), M_CODE + 4, "past the load");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "on the load");
+        core.set_reg(2, 0xdead_beef);
+        assert_eq!(gdb.ask("s"), "T05thread:1;");
         assert_eq!(core.reg(2), 1, "the bit, and nothing else");
     }
     assert_eq!(gdb.ask("z3,20000021,1"), "OK");
@@ -2005,7 +2530,7 @@ fn a_watchpoint_on_a_variable_is_hit_through_its_bit_band_alias() {
         seen.push(gdb.pc(0));
     }
     seen.sort_unstable();
-    assert_eq!(seen, [M_CODE + 2, M_CODE + 2, M_CODE + 4, M_CODE + 4]);
+    assert_eq!(seen, [M_CODE, M_CODE, M_CODE + 2, M_CODE + 2]);
     assert_eq!(gdb.ask("z4,20000020,4"), "OK");
 
     // Byte-exact: the other three bytes of the word the core rewrote are
@@ -2020,7 +2545,7 @@ fn a_watchpoint_on_a_variable_is_hit_through_its_bit_band_alias() {
     // program used, and reported there.
     assert_eq!(gdb.ask("Z2,2200042c,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:2200042c;");
-    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.pc(0), M_CODE);
     assert_eq!(gdb.ask("z2,2200042c,4"), "OK");
     // The alias word of a different bit of the same byte is another word.
     assert_eq!(gdb.ask("Z4,22000430,4"), "OK");
@@ -2069,7 +2594,7 @@ fn a_part_without_bit_banding_has_ordinary_memory_where_the_alias_would_be() {
     assert_eq!(gdb.ask("z4,20000020,4"), "OK");
     assert_eq!(gdb.ask("Z2,2200042c,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:2200042c;");
-    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.pc(0), M_CODE);
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,6 +2700,14 @@ enum State {
 }
 
 impl State {
+    /// The load.
+    const fn load(self) -> u64 {
+        match self {
+            State::Arm => 0x04,
+            State::Thumb => THUMB_CODE,
+        }
+    }
+
     /// The store, and the branch after it.
     const fn places(self) -> (u64, u64) {
         match self {
@@ -2280,10 +2813,11 @@ fn an_aarch32_core_serves_write_read_and_access_watchpoints_in_arm_and_thumb_sta
             assert_eq!(gdb.ask("Z2,2004,4"), "OK");
             for _ in 0..2 {
                 assert_eq!(gdb.cont(), "T05thread:1;watch:2004;", "{what}");
-                // The next instruction's address, with no Thumb bit in it:
-                // the state is `CPSR.T`, which the register file has.
-                assert_eq!(gdb.pc(0), branch, "{what}: past the store");
-                assert_eq!(u64::from(core.pc()), branch, "{what}");
+                // The instruction's own address — the store is not made —
+                // with no Thumb bit in it: the state is `CPSR.T`, which
+                // the register file has.
+                assert_eq!(gdb.pc(0), store, "{what}: on the store");
+                assert_eq!(u64::from(core.pc()), store, "{what}");
                 let flags = gdb.target.read_register(0, cpsr).expect("cpsr reads");
                 assert_eq!(
                     u32::from_le_bytes(flags.try_into().expect("four bytes")) & CPSR_T != 0,
@@ -2300,7 +2834,7 @@ fn an_aarch32_core_serves_write_read_and_access_watchpoints_in_arm_and_thumb_sta
             assert_eq!(gdb.ask("Z3,2004,4"), "OK");
             for _ in 0..2 {
                 assert_eq!(gdb.cont(), "T05thread:1;rwatch:2000;", "{what}");
-                assert_eq!(gdb.pc(0), store, "{what}: past the load");
+                assert_eq!(gdb.pc(0), state.load(), "{what}: on the load");
             }
             assert_eq!(gdb.ask("z3,2000,4"), "OK");
             assert_eq!(gdb.ask("z3,2004,4"), "OK");
@@ -2317,25 +2851,32 @@ fn an_aarch32_core_serves_write_read_and_access_watchpoints_in_arm_and_thumb_sta
             assert_eq!(
                 seen,
                 vec![
-                    (String::from("T05thread:1;awatch:2000;"), store),
-                    (String::from("T05thread:1;awatch:2004;"), branch),
+                    (String::from("T05thread:1;awatch:2000;"), state.load()),
+                    (String::from("T05thread:1;awatch:2004;"), store),
                 ],
                 "{what}"
             );
             assert_eq!(gdb.ask("z4,2000,8"), "OK");
             assert_eq!(gdb.ask("Z2,2006,1"), "OK");
             assert_eq!(gdb.cont(), "T05thread:1;watch:2006;", "{what}");
-            assert_eq!(gdb.pc(0), branch, "{what}");
+            assert_eq!(gdb.pc(0), store, "{what}");
             assert_eq!(gdb.ask("z2,2006,1"), "OK");
 
-            // By single steps from that stop: one instruction a step, and
-            // the one that makes the access says so.
+            // By single steps from that stop: the step that comes to the
+            // access is stopped before it and says so, and the step after
+            // is that instruction, once, and says nothing.
             assert_eq!(gdb.ask("Z4,2004,4"), "OK");
-            assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the branch");
-            assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the load");
-            assert_eq!(gdb.pc(0), store, "{what}");
-            assert_eq!(gdb.ask("s"), "T05thread:1;awatch:2004;", "{what}");
-            assert_eq!(gdb.pc(0), branch, "{what}");
+            for _ in 0..2 {
+                let cycles = core.cycles();
+                assert_eq!(gdb.ask("s"), "T05thread:1;awatch:2004;", "{what}");
+                assert_eq!(gdb.pc(0), store, "{what}");
+                assert_eq!(core.cycles(), cycles, "{what}: nothing was executed");
+                assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the store");
+                assert_eq!(gdb.pc(0), branch, "{what}");
+                assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the branch");
+                assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the load");
+                assert_eq!(gdb.pc(0), store, "{what}");
+            }
             assert_eq!(gdb.ask("z4,2004,4"), "OK");
             // A breakpoint is an address with no Thumb bit, as the program
             // counter is.
@@ -2408,17 +2949,20 @@ fn an_aarch32_watchpoint_under_the_mmu_is_on_the_virtual_address() {
             // it back; the store went where the table put that address.
             assert_eq!(gdb.ask("Z2,40000004,4"), "OK");
             assert_eq!(gdb.cont(), "T05thread:1;watch:40000004;", "{what}");
+            assert_eq!(gdb.pc(0), store, "{what}");
+            assert_eq!(physical(&gdb, ARM_PHYS + 4, 4), [0u8; 4], "{what}");
+            assert_eq!(gdb.ask("s"), "T05thread:1;", "{what}: the store");
             assert_eq!(gdb.pc(0), branch, "{what}");
             assert_eq!(physical(&gdb, ARM_PHYS + 4, 4), value, "{what}");
             assert_eq!(gdb.ask("m40000004,4"), "78563412");
             assert_eq!(gdb.ask("z2,40000004,4"), "OK");
             assert_eq!(gdb.ask("Z3,40000000,4"), "OK");
             assert_eq!(gdb.cont(), "T05thread:1;rwatch:40000000;", "{what}");
-            assert_eq!(gdb.pc(0), store, "{what}");
+            assert_eq!(gdb.pc(0), state.load(), "{what}");
             assert_eq!(gdb.ask("z3,40000000,4"), "OK");
             assert_eq!(gdb.ask("Z4,40000006,4"), "OK");
             assert_eq!(gdb.cont(), "T05thread:1;awatch:40000006;", "{what}");
-            assert_eq!(gdb.pc(0), branch, "{what}: the store, not the load");
+            assert_eq!(gdb.pc(0), store, "{what}: the store, not the load");
             assert_eq!(gdb.ask("z4,40000006,4"), "OK");
 
             // The watchpoint follows the address and not the memory: the
@@ -2449,6 +2993,11 @@ fn an_aarch32_watchpoint_is_hit_by_an_access_that_crosses_into_its_section() {
 
     assert_eq!(gdb.ask("Z2,400fffff,2"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:400fffff;");
+    // Refused whole: neither half is written.
+    assert_eq!(gdb.pc(0), 0x08, "on the store");
+    assert_eq!(physical(&gdb, ARM_PHYS + 0xf_fffe, 2), [0u8; 2]);
+    assert_eq!(physical(&gdb, ARM_PHYS_NEXT, 2), [0u8; 2]);
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
     assert_eq!(gdb.pc(0), 0x0c, "past the store");
     // Two halves, in two sections that are not neighbours.
     assert_eq!(physical(&gdb, ARM_PHYS + 0xf_fffe, 2), value[..2]);
@@ -2462,7 +3011,7 @@ fn an_aarch32_watchpoint_is_hit_by_an_access_that_crosses_into_its_section() {
     // The last byte it writes, and then the first it does not.
     assert_eq!(gdb.ask("Z4,40100001,1"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;awatch:40100001;");
-    assert_eq!(gdb.pc(0), 0x0c);
+    assert_eq!(gdb.pc(0), 0x08);
     assert_eq!(gdb.ask("z4,40100001,1"), "OK");
     assert_eq!(gdb.ask("Z4,40100002,2"), "OK");
     gdb.runs_on(8);

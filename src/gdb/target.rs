@@ -52,7 +52,8 @@ use std::sync::{Arc, Mutex};
 use rsemu_core::clock::GlobalTime;
 use rsemu_core::device::DeviceClass;
 use rsemu_core::exec::observe::{
-    AccessKinds, AccessObserver, AccessWatch, MemAccess, Verdict, WatchSet,
+    AccessKinds, AccessObserver, AccessWatch, MemAccess, MemAccessKind, PendingAccess, Verdict,
+    WatchSet,
 };
 use rsemu_core::machine::Machine;
 use rsemu_core::sched::ThreadingMode;
@@ -953,39 +954,85 @@ const fn bit_band_byte(address: u64) -> Option<u64> {
 /// rather than kept for ever.
 const TAP_LIMIT: usize = 1024;
 
+/// One watched access a processor made, or was stopped short of: what an
+/// [`AccessTap`] keeps of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    kind: MemAccessKind,
+    /// The address of the first byte, as the core reports it.
+    address: u64,
+    width: u8,
+    /// The address of the instruction, as the core reports it.
+    pc: u64,
+    /// Whether the access was **refused**: it has not been made, and the
+    /// processor stands on the instruction. Otherwise it has been made and
+    /// the processor is past it — or past the exception delivery it was
+    /// part of.
+    refused: bool,
+}
+
 /// The observer of one processor's watched accesses: it keeps each and
 /// stops the core.
 ///
-/// Nothing to decide, because the [`WatchSet`] it is attached with already
-/// holds exactly the armed ranges, per kind, and a core only reports an
-/// access the set covers. It *keeps* them, rather than leaving the stop to
-/// [`Machine::take_access_stops`], because that exit names only the first
-/// access an instruction was stopped for, and an instruction can make
-/// several — a copy that loads from one watched word and stores to another.
-/// One tap per processor, so each access is known by who made it.
+/// Nothing to decide, because the [`WatchSet`]s it is attached with already
+/// hold exactly the armed ranges, per kind, and a core only reports or
+/// offers an access one of them covers. It *keeps* them, rather than
+/// leaving the stop to [`Machine::take_access_stops`], because that exit
+/// names only the first access an instruction was stopped for, and an
+/// instruction can make several — a copy that loads from one watched word
+/// and stores to another. One tap per processor, so each access is known
+/// by who made it.
+///
+/// Both conventions come through here. An access the watch's set covers is
+/// shown [after it is made](AccessObserver::access). One its before-set
+/// covers is [offered first](AccessObserver::before) and refused, which
+/// stops the core on the instruction — unless it is one the core cannot
+/// refuse (the frame an exception pushes), which is going to be made
+/// whatever is answered and is kept as an access that was.
 #[derive(Debug, Default)]
 struct AccessTap {
-    seen: Mutex<Vec<MemAccess>>,
+    seen: Mutex<Vec<Seen>>,
 }
 
 impl AccessTap {
     /// Everything seen since the last call, in program order.
-    fn take(&self) -> Vec<MemAccess> {
+    fn take(&self) -> Vec<Seen> {
         match self.seen.lock() {
             Ok(mut seen) => std::mem::take(&mut *seen),
             Err(_) => Vec::new(),
+        }
+    }
+
+    fn keep(&self, entry: Seen) {
+        // A leaf lock, held for one push: what an observer is allowed.
+        if let Ok(mut seen) = self.seen.lock()
+            && seen.len() < TAP_LIMIT
+        {
+            seen.push(entry);
         }
     }
 }
 
 impl AccessObserver for AccessTap {
     fn access(&self, access: &MemAccess) -> Verdict {
-        // A leaf lock, held for one push: what an observer is allowed.
-        if let Ok(mut seen) = self.seen.lock()
-            && seen.len() < TAP_LIMIT
-        {
-            seen.push(*access);
-        }
+        self.keep(Seen {
+            kind: access.kind(),
+            address: access.address(),
+            width: access.width(),
+            pc: access.pc(),
+            refused: false,
+        });
+        Verdict::Stop
+    }
+
+    fn before(&self, access: &PendingAccess) -> Verdict {
+        self.keep(Seen {
+            kind: access.kind(),
+            address: access.address(),
+            width: access.width(),
+            pc: access.pc(),
+            refused: access.can_refuse(),
+        });
         Verdict::Stop
     }
 }
@@ -994,8 +1041,16 @@ impl AccessObserver for AccessTap {
 /// checked against what is still armed when its turn comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
-    /// An access an observed watchpoint covers.
+    /// An access an observed watchpoint covers, made.
     Observed(Observed),
+    /// An access an observed watchpoint covers, refused: the processor
+    /// stands on the instruction at `pc` with the access not made.
+    Refused {
+        /// The watchpoint the access belongs to.
+        watch: Observed,
+        /// Where the processor stood when it was refused.
+        pc: u64,
+    },
     /// A polled watchpoint whose bytes changed.
     Polled {
         /// The CPU the watchpoint was set on.
@@ -1012,6 +1067,23 @@ enum Cause {
 struct Pending {
     stop: Stop,
     cause: Cause,
+}
+
+/// A processor stopped before a watched access: where it stands, and the
+/// watchpoint the access it was refused belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    pc: u64,
+    watch: Observed,
+}
+
+/// A processor that was let through the instruction it was stopped on
+/// ([`Machine::pass_access_stop`]), as it stood when the pass was armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Passed {
+    pc: u64,
+    /// Its retirement counter then, if it has one.
+    retired: Option<u64>,
 }
 
 /// An armed breakpoint: an address, and which `Z` packet set it.
@@ -1040,9 +1112,10 @@ struct Breakpoint {
 /// ([`Device::access_watch_kinds`](rsemu_core::device::Device::access_watch_kinds),
 /// the seam of [`rsemu_core::exec::observe`]) serves all three kinds: `Z2`
 /// stops on a store to the range whether or not it changes a byte, `Z3` on a
-/// load from it, `Z4` on either. The core stops when the instruction that
-/// made the access is complete, so no other instruction has run, and a
-/// machine with one CPU runs at full speed until then. On an M-profile Arm
+/// load from it, `Z4` on either. The core stops itself on the instruction —
+/// before the access where it can, after it where it cannot (see "Before
+/// the access" below) — so no other instruction has run, and a machine with
+/// one CPU runs at full speed until then. On an M-profile Arm
 /// core a watchpoint in a bit-band region is hit through the alias of its
 /// bytes as well (the two bit-band regions and their alias windows, in this
 /// file's constants, say how and how far that can be trusted).
@@ -1055,6 +1128,57 @@ struct Breakpoint {
 /// behind to poll for. The module docs of [`super`] say which watchpoint is
 /// served which way, what address it is matched against, and where the
 /// program counter is when it is reported.
+///
+/// # Before the access, where a core can
+///
+/// Which side of the access a processor stops on is asked of the processor,
+/// watchpoint by watchpoint
+/// ([`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)).
+/// One that can refuse the accesses a watchpoint is about is handed the
+/// range in its watch's
+/// [before-set](rsemu_core::exec::observe::AccessWatch::before_set) and
+/// stops **on** the instruction, the access not made: the stop is reported
+/// with the program counter as it is, which is the convention of an Arm
+/// watchpoint, and a client that knows it steps the instruction and
+/// compares values for itself. One that cannot is handed the range in the
+/// set of accesses reported once made, and stops past the instruction —
+/// the convention of an x86 data breakpoint. Both can be on one bus, each
+/// reporting its own way.
+///
+/// A processor stopped before an access is **let through** when the machine
+/// next runs — a `c`, or an `s` of any thread —
+/// ([`Machine::pass_access_stop`]): the instruction it stands on runs once
+/// with nothing of it refused, so a step from such a stop is that
+/// instruction and is not reported a second time, and the watch covers the
+/// instruction after as it did before. Only the instruction the client was
+/// told about is let through, and only while the watchpoint it was told
+/// about is armed: not when the client moved the program counter, and not
+/// when it deleted the watchpoint — a watchpoint set in its place over the
+/// same bytes is owed its own stop, from the same instruction. Taking a
+/// watchpoint out and putting it back, as a client does around every stop,
+/// changes nothing.
+///
+/// What follows from stopping short:
+///
+/// * **An instruction that makes several accesses is stopped at the first
+///   that is watched**, and is then let through whole. A second watchpoint
+///   the same instruction would have hit is not reported, as it is not on
+///   hardware; where the core stops after the access each is a stop.
+///   Accesses the instruction made *before* the one it was refused have
+///   happened and stand — the first word of a pair store — and are made
+///   again when it is let through.
+/// * **What a core cannot be stopped short of is reported after it.** The
+///   frame an M-profile core pushes on exception entry is not an
+///   instruction it can abandon: the same watchpoint stops it with the
+///   exception taken, the program counter on the handler. The convention
+///   is a property of each stop, not of the core.
+/// * **Two cores stopped before accesses in one tick are found a resume
+///   apart.** Such a core closes the scheduling round where it stands, so
+///   the cores whose turn came after it have not run; the resume that
+///   follows finds the next of them stopped, with nothing having moved but
+///   the round. A step during which *another* core is stopped this way,
+///   before the stepped one has finished its instruction, is answered with
+///   that core's stop.
 ///
 /// # One stop at a time
 ///
@@ -1098,6 +1222,12 @@ pub struct MachineTarget<'a> {
     /// Per CPU: an address the resume loop must not report until the program
     /// counter has moved off it. Set by [`DebugTarget::begin_resume`].
     suppress: Vec<Option<u64>>,
+    /// Per CPU: the stop before an access it is standing on, from the run
+    /// that refused the access to the next one. See "Before the access".
+    held: Vec<Option<Held>>,
+    /// Per CPU: the pass the last run was started with, until it is known
+    /// to be spent.
+    passed: Vec<Option<Passed>>,
 }
 
 impl<'a> MachineTarget<'a> {
@@ -1149,6 +1279,8 @@ impl<'a> MachineTarget<'a> {
             });
         }
         let suppress = vec![None; cpus.len()];
+        let held = vec![None; cpus.len()];
+        let passed = vec![None; cpus.len()];
         MachineTarget {
             machine,
             cpus,
@@ -1158,6 +1290,8 @@ impl<'a> MachineTarget<'a> {
             pending: VecDeque::new(),
             last_watch: WatchKind::Write,
             suppress,
+            held,
+            passed,
         }
     }
 
@@ -1625,11 +1759,29 @@ impl<'a> MachineTarget<'a> {
             })
     }
 
+    /// Which of its guest's accesses a CPU can be stopped before making.
+    fn refusable(&self, cpu: usize) -> AccessKinds {
+        self.cpus
+            .get(cpu)
+            .and_then(|cpu| self.machine.devices().get(cpu.device))
+            .map_or(AccessKinds::NONE, |entry| {
+                entry.device().access_refuse_kinds()
+            })
+    }
+
+    /// Whether a watchpoint of `kind` stops `cpu` **before** the access
+    /// rather than after it: the core says it can refuse every access the
+    /// kind is about. Asked of each processor, so the two conventions can
+    /// stand side by side on one bus.
+    fn stops_before(&self, cpu: usize, kind: WatchKind) -> bool {
+        self.refusable(cpu).contains(kind.accesses())
+    }
+
     /// Whether a watchpoint of `kind` set on `cpu` is served by the access
     /// observer rather than by polling.
     ///
     /// It is when **every CPU in `cpu`'s address space** can report the
-    /// accesses the kind is about. A watchpoint is on memory, and GDB sets
+    /// accesses the kind is about, or be stopped before them. A watchpoint is on memory, and GDB sets
     /// one for the whole program rather than for a thread, so on a machine
     /// with several processors on one bus a store by any of them has to be
     /// seen. Where one of them cannot report, arming the others would be a
@@ -1639,13 +1791,22 @@ impl<'a> MachineTarget<'a> {
         cpu < self.cpus.len()
             && (0..self.cpus.len())
                 .filter(|peer| self.shares_space(cpu, *peer))
-                .all(|peer| self.observable(peer).contains(kind.accesses()))
+                .all(|peer| {
+                    self.observable(peer).contains(kind.accesses()) || self.stops_before(peer, kind)
+                })
     }
 
     /// Whether two observed watchpoints are the same one: the same range and
     /// kind in the same address space.
     fn same_watch(&self, a: &Observed, b: &Observed) -> bool {
         a.kind == b.kind && a.addr == b.addr && a.len == b.len && self.shares_space(a.cpu, b.cpu)
+    }
+
+    /// Whether `watch` is armed now: set, or taken out and set again —
+    /// with whichever thread of its address space selected, which after a
+    /// stop is the thread that stopped.
+    fn armed(&self, watch: &Observed) -> bool {
+        self.observed.iter().any(|w| self.same_watch(w, watch))
     }
 
     /// The bit-band alias words of `watch`'s bytes as `cpu` reaches them:
@@ -1703,6 +1864,15 @@ impl<'a> MachineTarget<'a> {
 
     /// Give every CPU the watch its observed watchpoints add up to.
     ///
+    /// Each watchpoint goes into one of the watch's two sets, by what the
+    /// processor answers: the **before-set** where it can refuse the
+    /// accesses the kind is about, so that it stops on the instruction, and
+    /// the set of accesses reported once made where it cannot. Never both:
+    /// a range in both would be heard of twice, refused and then made. The
+    /// one kind of access a before-set cannot stop short of — a frame an
+    /// exception pushes — is offered through it all the same and is not
+    /// lost (see [`AccessTap`]).
+    ///
     /// Called only when the list changed: attaching throws a translating
     /// engine's blocks away, and a target with no observed watchpoint never
     /// touches a core. Returns whether every core accepted.
@@ -1710,11 +1880,17 @@ impl<'a> MachineTarget<'a> {
         let mut accepted = true;
         for index in 0..self.cpus.len() {
             let compared = self.cpus[index].compared;
-            let mut set = WatchSet::new();
+            let mut after = WatchSet::new();
+            let mut before = WatchSet::new();
             for watch in &self.observed {
                 if !self.shares_space(watch.cpu, index) {
                     continue;
                 }
+                let set = if self.stops_before(index, watch.kind) {
+                    &mut before
+                } else {
+                    &mut after
+                };
                 let (first, last) = watch.bounds(compared);
                 if compared == u64::MAX || watch.spans_tags(compared) {
                     set.watch(watch.kind.accesses(), watch.addr..=watch.last());
@@ -1731,39 +1907,17 @@ impl<'a> MachineTarget<'a> {
                 }
             }
             let tap = Arc::clone(&self.cpus[index].tap);
-            let watch = (!set.is_empty()).then(|| AccessWatch::new(set, tap));
+            let watch = (!after.is_empty() || !before.is_empty())
+                .then(|| AccessWatch::new(after, tap).with_before_set(before));
             let device = self.cpus[index].device;
             accepted &= self.machine.attach_access_watch(device, watch);
         }
         accepted
     }
 
-    /// Empty the machine's own record of which processors an observer
-    /// stopped.
-    ///
-    /// It says less than the taps do — the first access of an instruction
-    /// that may have made several — and is taken so that it does not grow.
-    /// One thing in it is acted on: a stop taken **before** its access
-    /// ([`AccessStop::is_before`](rsemu_core::machine::AccessStop::is_before)).
-    /// That processor stands *on* the instruction, the access not made, and
-    /// every stop this target reports says the opposite: the instruction is
-    /// complete and the program counter past it. The watches armed here have
-    /// no before-set, so no core has a reason to stop that way for them; if
-    /// one does all the same, it is not reported as something it was not,
-    /// and it is not left refusing the same instruction for ever. The
-    /// instruction is let through
-    /// ([`Machine::pass_access_stop`]), and the access, once made, reaches
-    /// the tap and is reported like any other.
-    fn drain_access_stops(&mut self) {
-        for stop in self.machine.take_access_stops() {
-            if stop.is_before() {
-                let _ = self.machine.pass_access_stop(stop.device, true);
-            }
-        }
-    }
-
-    /// Queue a stop for every watched access the processors made during the
-    /// run that has just returned.
+    /// Queue a stop for every watched access the processors made, or were
+    /// stopped short of, during the run that has just returned. Returns
+    /// whether a processor was newly stopped **before** an access.
     ///
     /// Called after every run while an observed watchpoint is armed, so
     /// nothing is left with a core to be mistaken for a later access. The
@@ -1773,17 +1927,33 @@ impl<'a> MachineTarget<'a> {
     /// watchpoint — both halves of a read-modify-write under `Z4` — are one
     /// stop, as they are one debug exception on hardware; accesses that
     /// belong to different watchpoints are a stop each.
-    fn collect_accesses(&mut self) {
+    ///
+    /// A **refused** access is the one stop of its instruction, which went
+    /// no further. The processor is noted as standing on it
+    /// ([`MachineTarget::release`] is what lets it go), and it stands there
+    /// through any run that does not release it — it is offered the access
+    /// again each time and refused again — so a refusal of the access it
+    /// is already held for is the same stop and is not queued twice.
+    ///
+    /// The machine's own record of which processors an observer stopped
+    /// ([`Machine::take_access_stops`]) says less than the taps do — the
+    /// first access of an instruction that may have made several — and is
+    /// taken so that it does not grow. One thing in it is acted on: a
+    /// processor stopped before an access that no tap can account for. It
+    /// is not left refusing the same instruction for ever; the instruction
+    /// is let through.
+    fn collect_accesses(&mut self) -> bool {
         if self.observed.is_empty() {
-            return;
+            return false;
         }
-        self.drain_access_stops();
+        let stops = self.machine.take_access_stops();
+        let mut stopped_before = false;
         for cpu in 0..self.cpus.len() {
             let compared = self.cpus[cpu].compared;
             let mut claimed: Vec<Observed> = Vec::new();
             for access in self.cpus[cpu].tap.take() {
-                let wanted = AccessKinds::of(access.kind());
-                let width = u64::from(access.width().max(1));
+                let wanted = AccessKinds::of(access.kind);
+                let width = u64::from(access.width.max(1));
                 // The watchpoint set first is the one an access that
                 // touches several is named for. An access to a bit-band
                 // alias of a watched byte is an access to that byte.
@@ -1791,26 +1961,113 @@ impl<'a> MachineTarget<'a> {
                     if !self.shares_space(w.cpu, cpu) || !w.kind.accesses().contains(wanted) {
                         return None;
                     }
-                    if w.touched_by(access.address(), width, compared) {
-                        return Some((w, w.reported(access.address(), compared)));
+                    if w.touched_by(access.address, width, compared) {
+                        return Some((w, w.reported(access.address, compared)));
                     }
-                    Some((w, self.aliased(cpu, &w, access.address())?))
+                    Some((w, self.aliased(cpu, &w, access.address)?))
                 }) else {
                     // No watchpoint claims it: one was removed between the
                     // access and now. The core has stopped all the same.
                     continue;
                 };
+                let stop = Stop {
+                    cpu,
+                    kind: StopKind::Watchpoint { addr },
+                };
+                if access.refused {
+                    // The program counter as a register read will give it,
+                    // which is what it is compared with from here on.
+                    let pc = self.pc_of(cpu).unwrap_or(access.pc);
+                    let hold = Held { pc, watch };
+                    if self.held[cpu]
+                        .is_some_and(|held| held.pc == pc && self.same_watch(&held.watch, &watch))
+                    {
+                        continue;
+                    }
+                    self.held[cpu] = Some(hold);
+                    stopped_before = true;
+                    self.pending.push_back(Pending {
+                        stop,
+                        cause: Cause::Refused { watch, pc },
+                    });
+                    continue;
+                }
                 if claimed.contains(&watch) {
                     continue;
                 }
                 claimed.push(watch);
                 self.pending.push_back(Pending {
-                    stop: Stop {
-                        cpu,
-                        kind: StopKind::Watchpoint { addr },
-                    },
+                    stop,
                     cause: Cause::Observed(watch),
                 });
+            }
+        }
+        for stop in stops.into_iter().filter(|stop| stop.is_before()) {
+            let known = self
+                .cpus
+                .iter()
+                .position(|cpu| cpu.device == stop.device)
+                .is_some_and(|cpu| self.held[cpu].is_some());
+            if !known {
+                let _ = self.machine.pass_access_stop(stop.device, true);
+            }
+        }
+        stopped_before
+    }
+
+    /// Let go of every processor that stands stopped before an access, at
+    /// the point the machine is about to run again.
+    ///
+    /// The instruction such a processor stands on is **passed**
+    /// ([`Machine::pass_access_stop`]): it runs with nothing of it
+    /// refused, once, and the watch — never touched — covers the
+    /// instruction after. That is what a client's `s` from such a stop and
+    /// its `c` both need, and it is given only to the instruction the
+    /// client was told about:
+    ///
+    /// * not when the program counter has been moved off it — the pass
+    ///   would be spent on an instruction nobody was told anything about;
+    /// * not when the watchpoint is no longer armed. A client that takes
+    ///   its watchpoints out to step over one needs no pass, and one that
+    ///   deleted the watchpoint and set another over the same bytes is
+    ///   owed that one's stop.
+    ///
+    /// A pass given and not yet used — the processor did not get to run:
+    /// it sleeps, its clock is gated — is looked at again here. It is
+    /// taken back when the program counter has moved since, and given
+    /// again while the processor demonstrably has not run, because a
+    /// client's register or memory write reloads a core and a reload
+    /// disarms its pass.
+    fn release(&mut self) {
+        for cpu in 0..self.cpus.len() {
+            let device = self.cpus[cpu].device;
+            if let Some(hold) = self.held[cpu].take() {
+                let here = self.pc_of(cpu).ok() == Some(hold.pc);
+                let armed = here && self.armed(&hold.watch);
+                let armed = self.machine.pass_access_stop(device, armed) && armed;
+                self.passed[cpu] = armed.then(|| Passed {
+                    pc: hold.pc,
+                    retired: self.retired(cpu).ok().flatten(),
+                });
+            } else if let Some(pass) = self.passed[cpu] {
+                let retired = self.retired(cpu).ok().flatten();
+                let waiting = self.pc_of(cpu).ok() == Some(pass.pc)
+                    && retired.is_some()
+                    && retired == pass.retired;
+                let _ = self.machine.pass_access_stop(device, waiting);
+                if !waiting {
+                    self.passed[cpu] = None;
+                }
+            }
+        }
+    }
+
+    /// Forget every stop before an access and take back every pass: the
+    /// client they were for has gone.
+    fn forget_held(&mut self) {
+        for cpu in 0..self.cpus.len() {
+            if self.held[cpu].take().is_some() || self.passed[cpu].take().is_some() {
+                let _ = self.machine.pass_access_stop(self.cpus[cpu].device, false);
             }
         }
     }
@@ -1824,7 +2081,13 @@ impl<'a> MachineTarget<'a> {
     /// owed, and one whose watchpoint was deleted is not.
     fn still_owed(&self, pending: &Pending) -> bool {
         match pending.cause {
-            Cause::Observed(watch) => self.observed.contains(&watch),
+            Cause::Observed(watch) => self.armed(&watch),
+            // And the CPU has to be standing on the instruction still: an
+            // access that was not made is not going to be, once the client
+            // has moved the program counter.
+            Cause::Refused { watch, pc } => {
+                self.armed(&watch) && self.pc_of(pending.stop.cpu).ok() == Some(pc)
+            }
             Cause::Polled { cpu, addr, len } => self
                 .watchpoints
                 .iter()
@@ -1850,7 +2113,9 @@ impl<'a> MachineTarget<'a> {
             } else if wanted(&pending) {
                 self.pending.remove(at);
                 match pending.cause {
-                    Cause::Observed(watch) => self.last_watch = watch.kind,
+                    Cause::Observed(watch) | Cause::Refused { watch, .. } => {
+                        self.last_watch = watch.kind;
+                    }
                     Cause::Polled { .. } => self.last_watch = WatchKind::Write,
                     Cause::Breakpoint(_) => {}
                 }
@@ -2414,9 +2679,11 @@ impl DebugTarget for MachineTarget<'_> {
             // A stop already queued for it stays queued: the client may be
             // about to put the watchpoint back, and `still_owed` is asked
             // when it resumes. Nothing new can be: every run is followed by
-            // `collect_accesses`, so no core is holding an access now.
+            // `collect_accesses`, so no core is holding an access now. A
+            // processor stopped before an access of this watchpoint stays
+            // noted as such until the resume, for the same reason.
             let _ = self.rearm();
-            self.drain_access_stops();
+            let _ = self.machine.take_access_stops();
         }
         match kind {
             WatchKind::Write => self.remove_watchpoint(cpu, addr, len),
@@ -2431,10 +2698,11 @@ impl DebugTarget for MachineTarget<'_> {
     fn client_gone(&mut self) {
         // Nobody is left to report a queued stop to.
         self.pending.clear();
+        self.forget_held();
         if !self.observed.is_empty() {
             self.observed.clear();
             let _ = self.rearm();
-            self.drain_access_stops();
+            let _ = self.machine.take_access_stops();
         }
     }
 
@@ -2490,6 +2758,9 @@ impl DebugTarget for MachineTarget<'_> {
         if let Some(stop) = self.take_pending(|_| true) {
             return Ok(stop);
         }
+        // A processor stopped before an access makes it now: for this CPU
+        // that is the step, and it is not reported a second time.
+        self.release();
         // One tick is one instruction only on a machine that stands where
         // its clock says. A session's own free run is settled when it is
         // interrupted (`DebugTarget::settle`); this is for a machine
@@ -2512,12 +2783,15 @@ impl DebugTarget for MachineTarget<'_> {
                 stood.push(self.pc_of(index).ok());
             }
         }
+        let mut finished = false;
         for _ in 0..MAX_TICKS_PER_INSN {
             self.tick()?;
-            self.collect_accesses();
-            // A core an observer stopped has finished its instruction, and
-            // when it is this one that is where the step ends.
+            let stopped_before = self.collect_accesses();
+            // A core an observer stopped has finished its instruction — or
+            // was refused it, and stands on it — and when it is this one
+            // that is where the step ends.
             if self.pending.iter().any(|p| p.stop.cpu == cpu) {
+                finished = true;
                 break;
             }
             let moved = match before_retired {
@@ -2528,6 +2802,15 @@ impl DebugTarget for MachineTarget<'_> {
                 None => self.pc_of(cpu)? != before_pc,
             };
             if moved {
+                finished = true;
+                break;
+            }
+            // Another CPU was stopped before an access, and this one has
+            // not finished its instruction. That processor stands where it
+            // is until it is let go, and a round it closes on its way may
+            // be one this CPU never ran in: ticking on could wait for ever.
+            // Its stop is what the step ends in.
+            if stopped_before {
                 break;
             }
         }
@@ -2565,6 +2848,9 @@ impl DebugTarget for MachineTarget<'_> {
         {
             return Ok(stop);
         }
+        if !finished && let Some(stop) = self.take_pending(|_| true) {
+            return Ok(stop);
+        }
         Ok(Stop {
             cpu,
             kind: StopKind::Trap,
@@ -2595,6 +2881,9 @@ impl DebugTarget for MachineTarget<'_> {
         if let Some(stop) = self.take_pending(|_| true) {
             return Ok(Some(stop));
         }
+        // Every stop has been told: a processor stopped before an access
+        // makes it now.
+        self.release();
         // Nothing armed: run flat out. This is the case that matters for
         // "attach, look around, continue".
         if self.breakpoints.is_empty() && self.watchpoints.is_empty() {

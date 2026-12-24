@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-core = { version = "0.2.12", default-features = false }
+rsemu-core = { version = "0.2.13", default-features = false }
 fstool = { version = ">=0.4.26, <0.4.28", default-features = false, features = ["gzip", "zstd"], optional = true }
 minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
 oxideav-png = { version = "0.1.12", default-features = false, optional = true }
@@ -53,8 +53,10 @@ rsemu-bus = { version = "0.2", features = ["bus-usb"] }
 # AArch32 A-profile one. `-vfp` is there because a Cortex-A9 does not
 # construct without its floating point. 0.4.20 is where that A-profile core
 # answers the identity from `debug_translate` while its MMU is off, which is
-# what tests/gdb_watch.rs asserts the memory map is offered for.
-rsemu-cpu-arm = { version = "0.4.20", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
+# what tests/gdb_watch.rs asserts the memory map is offered for. 0.4.21 is
+# where all three stop *before* an access (`Device::access_refuse_kinds`),
+# which is the convention that file asserts of them.
+rsemu-cpu-arm = { version = "0.4.21", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
 rsemu-cpu-x86 = { version = "0.4.9", features = ["cpu-x86"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }

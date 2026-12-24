@@ -54,7 +54,9 @@
 //!   range, **including one that writes the value already there**; `Z3` on
 //!   any load; `Z4` on either. The reply is `T05thread:<n>;watch:<addr>;`,
 //!   `rwatch` or `awatch` by the kind of the watchpoint that was hit, and
-//!   the thread is the CPU that made the access.
+//!   the thread is the CPU that made the access — or, on a core that is
+//!   stopped *before* it, is about to: the table's last column, and "Where
+//!   the program counter is" below.
 //! * **Polled**, on every other core, and for `Z2` only: the bytes are
 //!   compared with a shadow copy after every tick, so a store is seen when it
 //!   *changes* a byte. `Z3` and `Z4` get the empty reply there, which is how a
@@ -64,14 +66,19 @@
 //! Which core is served which way is asked of the core and not kept in a
 //! list here, so this table is what the cores answer today:
 //!
-//! | Core | `Z2` | `Z3`, `Z4` |
-//! | --- | --- | --- |
-//! | `cpu.arm.a64` — AArch64 | observed | observed |
-//! | `cpu.arm` — AArch32 A profile, ARMv5TE to ARMv8-A, ARM and Thumb state (`rsemu-cpu-arm` 0.4.18 on) | observed | observed |
-//! | `cpu.arm.v7m` — M profile, ARMv6-M, ARMv7-M and Armv8-M parts (`rsemu-cpu-arm` 0.4.18 on) | observed | observed |
-//! | `cpu.x86` — every variant and mode | observed | observed |
-//! | every other core — the 6502, RISC-V and the rest | polled | refused |
-//! | any core sharing its address space with one that is polled | polled | refused |
+//! | Core | `Z2` | `Z3`, `Z4` | the core stops |
+//! | --- | --- | --- | --- |
+//! | `cpu.arm.a64` — AArch64 | observed | observed | before the access (`rsemu-cpu-arm` 0.4.21 on; after it, earlier) |
+//! | `cpu.arm` — AArch32 A profile, ARMv5TE to ARMv8-A, ARM and Thumb state (`rsemu-cpu-arm` 0.4.18 on) | observed | observed | before the access (0.4.21 on) |
+//! | `cpu.arm.v7m` — M profile, ARMv6-M, ARMv7-M and Armv8-M parts (`rsemu-cpu-arm` 0.4.18 on) | observed | observed | before the access (0.4.21 on), but after an exception entry's frame |
+//! | `cpu.x86` — every variant and mode | observed | observed | after the access |
+//! | every other core — the 6502, RISC-V and the rest | polled | refused | after the tick the bytes changed in |
+//! | any core sharing its address space with one that is polled | polled | refused | the same |
+//!
+//! The last column is asked of the core too
+//! ([`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)),
+//! per watchpoint and per processor: two cores on one bus can each stop
+//! their own way for the same watchpoint.
 //!
 //! What that leaves a user to know:
 //!
@@ -123,50 +130,88 @@
 //!   is reported as one to the byte the alias would have named.
 //! * **An exception frame is an access, on the M profile.** The words an
 //!   exception entry pushes and its return pops are the processor's own
-//!   stores and loads and hit a watchpoint on the stack like any other. The
-//!   stop is then with the exception *taken* — the program counter is the
-//!   handler's first instruction — or returned from. The record of an
-//!   access does not carry the security state it was made in, so on a part
-//!   with the Security Extension a watchpoint is matched on the address in
-//!   both states.
+//!   stores and loads and hit a watchpoint on the stack like any other. An
+//!   entry is not an instruction the core can be stopped short of, so that
+//!   stop — alone on this core — comes *after* the access: the frame is
+//!   pushed, the exception *taken*, and the program counter is the
+//!   handler's first instruction. A return's pops are the returning
+//!   instruction's own (`bx lr`, `pop {pc}`) and stop the core on it like
+//!   any load, still in the handler. The record of an access does not
+//!   carry the security state it was made in, so on a part with the
+//!   Security Extension a watchpoint is matched on the address in both
+//!   states.
 //! * **It is the memory's, not a thread's.** A `Z` packet's address is read
 //!   through the selected thread, but the watchpoint is one per range and
 //!   kind in that thread's *address space*: `z` removes it whichever thread
 //!   of that space is selected by then, which after a stop is the thread
 //!   that stopped.
-//! * **The program counter is past the instruction**, on every architecture.
-//!   The core stops when the instruction that made the access is complete —
-//!   the store is in memory, the load in its register — and nothing after it
-//!   has run. It is the instruction's address and nothing else: in Thumb
-//!   state, and on the M profile always, the state bit is in `cpsr` or
-//!   `xpsr` and not in bit 0 of `pc`, as it is not in a breakpoint's
-//!   address. The protocol's documentation gives a watchpoint stop a data
-//!   address and says nothing of the program counter (GDB manual, "Stop
-//!   Reply Packets"), so what a client expects is its architecture's
-//!   convention. On x86 a data breakpoint is a trap, taken after the
-//!   instruction (Intel SDM volume 3, §18.2.4), and this is that. On AArch64
-//!   a watchpoint exception is taken *before* the instruction completes,
-//!   with the preferred return address the instruction's own (Arm ARM
-//!   D2.10), so a client that assumes so steps the *next* instruction before
-//!   it compares values: the old and new values it prints are right unless
-//!   that next instruction writes the same bytes, and the location it shows
-//!   is one instruction late. The 32-bit Arm cores stop the same way, and
-//!   what a client for them does with it has not been tried: the GDB this
-//!   was developed against has no Arm port.
+//! * **Where the program counter is** depends on the core, and is the
+//!   convention of its architecture. The protocol's documentation gives a
+//!   watchpoint stop a data address and says nothing of the program counter
+//!   (GDB manual, "Stop Reply Packets"), so what a client expects is what
+//!   its architecture's hardware does.
 //!
-//!   That cannot be put right here. An observer of accesses that have
-//!   happened cannot stop the instruction short
-//!   ([`rsemu_core::exec::observe`], "The contract a core keeps", and
-//!   [`Verdict::Stop`](rsemu_core::exec::observe::Verdict::Stop): "not undone
-//!   and not cut short"), and the two things a stub could do alone are both
-//!   wrong: writing the instruction's address back into the program counter
-//!   runs the instruction a second time on resume — a second store to a
-//!   device register, a second post-indexed increment of the base register
-//!   — and reporting that address without writing it would be a register
-//!   file that is not the machine's. What it takes is a core that asks
-//!   *before* the access and leaves with the instruction not executed.
-//!   `rsemu-core` has had the seam for that since 0.2.12 and no core
-//!   implements it yet: see "What is not here".
+//!   On the Arm cores it is **on the instruction, which has not made the
+//!   access**: the store is not in memory, the load not in its register,
+//!   no base register written back. That is where an AArch64 watchpoint
+//!   exception is taken, with the preferred return address the
+//!   instruction's own (Arm ARM, DDI 0487, D2.10), and where a synchronous
+//!   AArch32 watchpoint debug event is (DDI 0406C, chapter C3). A client
+//!   for those architectures steps the instruction itself and compares the
+//!   watched bytes before and after, so the old and new values it shows
+//!   are this instruction's and the location is this instruction. The M
+//!   profile is stopped the same way because the core offers it, not
+//!   because its hardware does: a DWT comparator match is a debug event
+//!   taken after the instruction (ARMv7-M ARM, DDI 0403E, C1.8), so a
+//!   client that expects *that* of an M-profile target finds the watched
+//!   bytes unchanged at the stop, and changed one step on. Nothing has happened yet at an `rwatch` or `awatch` stop
+//!   either; the value a client shows for one is whatever it reads, when it
+//!   reads it. The stub does the stepping-over for a client that does not:
+//!   the resume after such a stop — `c`, or `s`, which is then exactly that
+//!   instruction — lets the one instruction through, and it is not reported
+//!   again. A client that takes the watchpoint out to step, as GDB does,
+//!   and one that leaves it in get the same machine.
+//!
+//!   The address is the instruction's and nothing else: in Thumb state, and
+//!   on the M profile always, the state bit is in `cpsr` or `xpsr` and not
+//!   in bit 0 of `pc`, as it is not in a breakpoint's address. What was
+//!   tried against these stops is the stub's own protocol tests
+//!   (`tests/gdb_watch.rs`): the GDB this was developed against has no Arm
+//!   port.
+//!
+//!   On x86 it is **past the instruction**, which is complete: a data
+//!   breakpoint there is a trap, taken after the instruction (Intel SDM
+//!   volume 3, §18.2.4). Nothing is stepped over on the resume.
+//!
+//!   What stopping short costs, on the cores that do it:
+//!
+//!   * An instruction that makes several accesses stops at the **first**
+//!     that is watched and is then let through whole, so a second
+//!     watchpoint the same instruction would have hit is not reported —
+//!     the load and the store of a copy, each under a watchpoint of its
+//!     own. Hardware does the same. (A client comparing the bytes of a
+//!     `watch` across its step still sees them change.) On x86 each is a
+//!     stop.
+//!   * Accesses the instruction made *before* the one it was stopped at
+//!     have happened: the first word of an `stp` or a `push` whose second
+//!     is watched is in memory at the stop, and is stored again when the
+//!     instruction is let through, as when such an instruction faults part
+//!     way and is restarted.
+//!   * The instruction is let through only if it is still the one the
+//!     client was told about: the program counter has not been moved, and
+//!     the watchpoint is still set (taken out and put back counts as set).
+//!     A watchpoint deleted at the stop and another set over the same
+//!     bytes is a second stop from the same instruction, for the new one.
+//!   * A breakpoint on the same instruction is reported first, on arriving
+//!     there, and the watchpoint by the resume after it, from the same
+//!     place.
+//!   * Two cores stopped before accesses in the same tick are reported a
+//!     resume apart like any two stops, but the second is *found* by that
+//!     resume: a core stopped this way ends the scheduling round where it
+//!     stands, before the turn of the cores after it. Nothing but the round
+//!     moves in between. A `s` during which another core is stopped before
+//!     an access, with the stepped one not yet through its instruction, is
+//!     answered with that stop.
 //! * **Several stops at once are reported one at a time.** A stop reply
 //!   carries one thread and one reason, and with every thread stopped
 //!   together a resume is answered by one reply ("Stop Reply Packets";
@@ -245,23 +290,11 @@
 //!   and `Z4` need to observe a guest *read*, which only the core making it
 //!   can. Where it cannot they are refused, not faked — see "Watchpoints"
 //!   above.
-//! * **A watchpoint that stops before the access.** What the Arm
-//!   convention wants (see "Watchpoints"). `rsemu-core` 0.2.12 has the seam
-//!   — a watch's
-//!   [before-set](rsemu_core::exec::observe::AccessWatch::before_set), the
-//!   [`WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE) exit with
-//!   the program counter still on the instruction, and
-//!   [`Machine::pass_access_stop`](rsemu_core::machine::Machine::pass_access_stop)
-//!   to let that one instruction through — and no core answers
-//!   [`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)
-//!   with anything yet, so the stub arms no before-set and every watchpoint
-//!   is reported after its instruction. What is left to do here when a core
-//!   does: arm the before-set on the processors that can refuse, report
-//!   such a stop with the program counter as it is, and pass the
-//!   instruction on the resume that follows. Until then a stop of that kind
-//!   is not expected; one that arrives is not reported as an access that
-//!   happened — the instruction is passed, and its access is reported when
-//!   it has been made.
+//! * **A stop before the access on a core that cannot refuse one.** Which
+//!   convention a watchpoint stop uses is the core's
+//!   ([`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)):
+//!   the Arm cores stop before, x86 after, and the stub does not turn one
+//!   into the other — see "Watchpoints".
 //! * **The core's own word on bit-banding.** An M-profile core says whether
 //!   it decodes the alias windows from `rsemu-cpu-arm` 0.4.20, as a
 //!   [`Device::export`](rsemu_core::device::Device::export) whose number
