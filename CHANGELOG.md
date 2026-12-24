@@ -10,6 +10,22 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.8](https://github.com/rsemu/rsemu-host/compare/v0.2.7...v0.2.8) - 2026-12-24
+
+### Added
+
+- *(gdb)* stop before the access on a core that can refuse one
+
+### Fixed
+
+- *(gdb)* walk a watched machine by ticks under the parallel scheduler
+- *(gdb)* let through a processor that was stopped before its access
+- *(gdb)* settle the machine when a run is stopped, instead of ending slices on the quantum grid
+
+### Other
+
+- *(gdb)* settling, the stop before an access, and who knows about bit-banding
+- *(gdb)* the memory map is offered to an AArch32 A-profile core with its MMU off
 ## [0.2.7](https://github.com/rsemu/rsemu-host/compare/v0.2.6...v0.2.7) - 2026-12-23
 
 ### Added
