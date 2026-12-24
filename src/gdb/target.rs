@@ -906,8 +906,16 @@ const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 ///
 /// Whether a part *has* the windows is the core's to know (a Cortex-M3 or
 /// -M4 does; a Cortex-M7, every ARMv6-M and every Armv8-M part does not, and
-/// an Armv8-M SoC may have peripherals at `0x42000000`), and there is no
-/// route from here to ask it. What stands in for the answer is the bus: the
+/// an Armv8-M SoC may have peripherals at `0x42000000`). The core says so
+/// from `rsemu-cpu-arm` 0.4.20, but as a
+/// [`Device::export`](rsemu_core::device::Device::export) whose number and
+/// whose answer's type are both that crate's, and this one depends on no
+/// CPU family: everything it knows of a core reaches it through
+/// `rsemu-core` — the register map the catalog hands over, the methods of
+/// `Device`. Asking by the bare number would be no better than what is
+/// here, because an older core that bit-bands answers nothing just as a
+/// part without the windows does. So until the question has a number and a
+/// plain answer in `rsemu-core`, what stands in for it is the bus: the
 /// alias is decoded by the core before the bus is reached, so a board gives
 /// a bit-banding part nothing there, and an access to an address with
 /// nothing mapped, on a part without the windows, faults and is not
@@ -2656,7 +2664,13 @@ impl DebugTarget for MachineTarget<'_> {
     /// region that has already promised it is offered.
     ///
     /// **Only while the CPU is not translating**, because the ranges are bus
-    /// addresses: see the first lines of the body. A client fetches the map
+    /// addresses: see the first lines of the body. "Not translating" is the
+    /// core's own word,
+    /// [`DebugTranslation::Identity`](rsemu_core::device::DebugTranslation::Identity)
+    /// from `debug_translate`: a core with no MMU, and one whose MMU is off
+    /// and says so — the x86 core before paging is on, and the AArch32
+    /// A-profile core from `rsemu-cpu-arm` 0.4.20 (before that it answered
+    /// a mapping of each address onto itself, and was given no map). A client fetches the map
     /// once, so one that attached before the guest turned its MMU on keeps
     /// the map it was given; `set mem inaccessible-by-default off` is what
     /// that session needs to read a virtual address the map does not list.

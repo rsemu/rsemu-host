@@ -111,8 +111,9 @@
 //!   that holds the bit**. A store through the alias is a write and not a
 //!   read. The other way about is not done: a watchpoint set on an alias
 //!   address is hit by an access to that alias only, not by one to the word
-//!   behind it. Whether the part has the windows is not something a core
-//!   can be asked, so the bus is: a watched byte's alias words count as
+//!   behind it. Whether the part has the windows is the core's to say, and
+//!   it does not say it anywhere this crate can hear (see "What is not
+//!   here"), so the bus is asked: a watched byte's alias words count as
 //!   aliases when the board maps nothing over them, which is right for a
 //!   part that bit-bands (the core decodes the alias before the bus) and
 //!   for one that does not on a board with memory or peripherals there (an
@@ -153,8 +154,8 @@
 //!   what a client for them does with it has not been tried: the GDB this
 //!   was developed against has no Arm port.
 //!
-//!   That cannot be put right here. The access observer is told of an access
-//!   once it has happened and cannot stop the instruction short
+//!   That cannot be put right here. An observer of accesses that have
+//!   happened cannot stop the instruction short
 //!   ([`rsemu_core::exec::observe`], "The contract a core keeps", and
 //!   [`Verdict::Stop`](rsemu_core::exec::observe::Verdict::Stop): "not undone
 //!   and not cut short"), and the two things a stub could do alone are both
@@ -163,8 +164,9 @@
 //!   device register, a second post-indexed increment of the base register
 //!   — and reporting that address without writing it would be a register
 //!   file that is not the machine's. What it takes is a core that asks
-//!   *before* the access and leaves with the instruction not executed: see
-//!   "What is not here".
+//!   *before* the access and leaves with the instruction not executed.
+//!   `rsemu-core` has had the seam for that since 0.2.12 and no core
+//!   implements it yet: see "What is not here".
 //! * **Several stops at once are reported one at a time.** A stop reply
 //!   carries one thread and one reason, and with every thread stopped
 //!   together a resume is answered by one reply ("Stop Reply Packets";
@@ -186,9 +188,26 @@
 //!   translating engine interprets while it is watched. With several CPUs, or
 //!   with a breakpoint or a polled watchpoint armed as well, the machine is
 //!   walked a tick at a time so that every CPU is on the instruction.
-//!   A slice of free running ends on the scheduler's quantum grid, so that
-//!   a machine stopped by Ctrl-C has every processor standing where virtual
-//!   time says and the step after it is one instruction.
+//!   A slice of free running is ten milliseconds of virtual time from
+//!   wherever it began and is run with
+//!   [`Machine::run_until`](rsemu_core::machine::Machine::run_until), so
+//!   a session that never stops the guest runs it as `rsemu run` does.
+//!   Such a slice as a rule ends inside a scheduling round, which is then
+//!   not started: the processors stand behind virtual time until the next
+//!   slice. When the run is stopped instead — Ctrl-C, or a client
+//!   attaching to a machine that was running — the stub has the machine
+//!   run what it left deferred
+//!   ([`Machine::settle`](rsemu_core::machine::Machine::settle), through
+//!   [`DebugTarget::settle`]) before it answers, so the registers a client
+//!   reads are those of a machine standing where its clock says and the
+//!   step after is one instruction. A watched access among the deferred
+//!   instructions ends that early and is what the client is told, in place
+//!   of the interrupt; the rest is run by the next resume. A step or a
+//!   continue that finds the machine behind its clock for any other reason
+//!   — the monitor's `run` — settles it first in the same way. Settling
+//!   puts a scheduling boundary where the client stopped, as a step does,
+//!   so a session that interrupts a run is not instruction-for-instruction
+//!   the run that was never stopped.
 //!
 //! The watch is taken off the cores again when the watchpoint is removed and
 //! when the client goes away ([`DebugTarget::client_gone`]).
@@ -223,16 +242,31 @@
 //!   and `Z4` need to observe a guest *read*, which only the core making it
 //!   can. Where it cannot they are refused, not faked — see "Watchpoints"
 //!   above.
-//! * **A watchpoint that stops before the access.** What AArch64's
-//!   convention wants (see "Watchpoints") and the observer cannot give. The
-//!   missing piece is in `rsemu-core` and the cores: a way for a watch to
-//!   ask that an access its [`WatchSet`](rsemu_core::exec::observe::WatchSet)
-//!   covers be refused *before* it is made — the core leaving with
-//!   [`ExitReason::WATCH`](rsemu_core::exec::ExitReason::WATCH), the program
-//!   counter still on the instruction and no register or memory changed, as
-//!   it leaves for a data abort it does not deliver — and a way to let that
-//!   one instruction through on the next run, which is how a client steps
-//!   off it.
+//! * **A watchpoint that stops before the access.** What the Arm
+//!   convention wants (see "Watchpoints"). `rsemu-core` 0.2.12 has the seam
+//!   — a watch's
+//!   [before-set](rsemu_core::exec::observe::AccessWatch::before_set), the
+//!   [`WATCH_BEFORE`](rsemu_core::exec::ExitReason::WATCH_BEFORE) exit with
+//!   the program counter still on the instruction, and
+//!   [`Machine::pass_access_stop`](rsemu_core::machine::Machine::pass_access_stop)
+//!   to let that one instruction through — and no core answers
+//!   [`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)
+//!   with anything yet, so the stub arms no before-set and every watchpoint
+//!   is reported after its instruction. What is left to do here when a core
+//!   does: arm the before-set on the processors that can refuse, report
+//!   such a stop with the program counter as it is, and pass the
+//!   instruction on the resume that follows. Until then a stop of that kind
+//!   is not expected; one that arrives is not reported as an access that
+//!   happened — the instruction is passed, and its access is reported when
+//!   it has been made.
+//! * **The core's own word on bit-banding.** An M-profile core says whether
+//!   it decodes the alias windows from `rsemu-cpu-arm` 0.4.20, as a
+//!   [`Device::export`](rsemu_core::device::Device::export) whose number
+//!   and whose answer's type belong to that crate. This crate depends on no
+//!   CPU family — what it knows of a core comes through `rsemu-core` — so
+//!   it cannot name either, and the bus heuristic of "Watchpoints" stands,
+//!   wrong corner included. An export number and a plain-data answer owned
+//!   by `rsemu-core` is what would let the stub ask.
 //! * **A register view on `Device`.** There is no route from a `dyn Device` to a
 //!   concrete CPU, so registers are read and written through the device's
 //!   snapshot chunk with a per-class byte map. See [`rsemu_core::debug`].
