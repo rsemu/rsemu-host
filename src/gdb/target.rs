@@ -1729,6 +1729,30 @@ impl<'a> MachineTarget<'a> {
         accepted
     }
 
+    /// Empty the machine's own record of which processors an observer
+    /// stopped.
+    ///
+    /// It says less than the taps do — the first access of an instruction
+    /// that may have made several — and is taken so that it does not grow.
+    /// One thing in it is acted on: a stop taken **before** its access
+    /// ([`AccessStop::is_before`](rsemu_core::machine::AccessStop::is_before)).
+    /// That processor stands *on* the instruction, the access not made, and
+    /// every stop this target reports says the opposite: the instruction is
+    /// complete and the program counter past it. The watches armed here have
+    /// no before-set, so no core has a reason to stop that way for them; if
+    /// one does all the same, it is not reported as something it was not,
+    /// and it is not left refusing the same instruction for ever. The
+    /// instruction is let through
+    /// ([`Machine::pass_access_stop`]), and the access, once made, reaches
+    /// the tap and is reported like any other.
+    fn drain_access_stops(&mut self) {
+        for stop in self.machine.take_access_stops() {
+            if stop.is_before() {
+                let _ = self.machine.pass_access_stop(stop.device, true);
+            }
+        }
+    }
+
     /// Queue a stop for every watched access the processors made during the
     /// run that has just returned.
     ///
@@ -1744,9 +1768,7 @@ impl<'a> MachineTarget<'a> {
         if self.observed.is_empty() {
             return;
         }
-        // The machine's own record of who stopped says less than the taps
-        // do, and is taken so that it does not grow.
-        let _ = self.machine.take_access_stops();
+        self.drain_access_stops();
         for cpu in 0..self.cpus.len() {
             let compared = self.cpus[cpu].compared;
             let mut claimed: Vec<Observed> = Vec::new();
@@ -2385,7 +2407,7 @@ impl DebugTarget for MachineTarget<'_> {
             // when it resumes. Nothing new can be: every run is followed by
             // `collect_accesses`, so no core is holding an access now.
             let _ = self.rearm();
-            let _ = self.machine.take_access_stops();
+            self.drain_access_stops();
         }
         match kind {
             WatchKind::Write => self.remove_watchpoint(cpu, addr, len),
@@ -2403,7 +2425,7 @@ impl DebugTarget for MachineTarget<'_> {
         if !self.observed.is_empty() {
             self.observed.clear();
             let _ = self.rearm();
-            let _ = self.machine.take_access_stops();
+            self.drain_access_stops();
         }
     }
 
