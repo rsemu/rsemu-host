@@ -310,10 +310,29 @@ impl Stub {
         if self.interrupt_pending {
             self.interrupt_pending = false;
             self.running = false;
-            self.last_stop = Stop {
-                cpu: self.cont_thread.cpu(self.query_thread),
-                kind: StopKind::Interrupt,
-            };
+            // The run ends here, and the client's next packets read
+            // registers and step: the target is asked to stand where its
+            // clock says first. A stop it meets on the way is the answer to
+            // this resume — one reply, and the client that sent Ctrl-C is
+            // waiting for exactly one — and the interrupt has done what it
+            // was for.
+            match target.settle() {
+                Ok(Some(stop)) => self.stopped(stop, target),
+                Ok(None) => {
+                    self.last_stop = Stop {
+                        cpu: self.cont_thread.cpu(self.query_thread),
+                        kind: StopKind::Interrupt,
+                    };
+                }
+                Err(e) => {
+                    let text = format!("rsemu: the machine stopped: {e}\n");
+                    self.send_console(&text, out);
+                    self.last_stop = Stop {
+                        cpu: self.query_thread,
+                        kind: StopKind::Trap,
+                    };
+                }
+            }
             self.send_stop(out);
             return Outcome::Continue;
         }

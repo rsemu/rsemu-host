@@ -32,6 +32,7 @@ mod common;
 
 use crate::common::host::gdb::{DebugTarget, MachineTarget, StopKind};
 use crate::common::machine::{Machine, catalog};
+use rsemu_core::clock::GlobalTime;
 use rsemu_core::sched::ThreadingMode;
 
 const HETEROGENEOUS: &str = include_str!("fixtures/heterogeneous.machine");
@@ -226,6 +227,48 @@ fn a_debugger_drives_a_parallel_machine() {
     // And the hart has been running all along: its own program counter moved.
     let after = target.read_registers(hart).expect("the hart's registers");
     assert_ne!(before, after, "the other core never ran");
+}
+
+#[test]
+fn a_step_after_a_free_run_is_one_instruction_on_either_scheduler() {
+    // A free slice ends inside a scheduling round as a rule, and the round
+    // is not started: both cores then stand behind virtual time, and a step
+    // from there would run all of it. `settle` is what a session calls when
+    // its client interrupts the run, and it is the scheduler's own answer,
+    // so it has to hold where the rounds run on other threads too.
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let mut m = board(mode);
+        let mut target = MachineTarget::new(&mut m, crate::common::host::gdb::arch::all());
+        let mos = cpu_named(&target, "cpu.mos6502");
+        let pc = |target: &MachineTarget<'_>| {
+            let arch = target.arch(mos).expect("an arch");
+            let bytes = target.read_register(mos, arch.pc).expect("a pc");
+            u64::from(bytes[0]) | u64::from(bytes[1]) << 8
+        };
+        let mut deferred = false;
+        for stepped in [3, 11] {
+            // Off whatever grid the scheduler keeps, by a few cycles.
+            for _ in 0..stepped {
+                target.step(mos).expect("a step");
+            }
+            target.begin_resume();
+            for _ in 0..3 {
+                assert_eq!(target.resume().expect("the machine runs"), None);
+            }
+            deferred |= target.machine().deferred() != GlobalTime::ZERO;
+            assert_eq!(target.settle().expect("the machine settles"), None);
+            assert_eq!(target.machine().deferred(), GlobalTime::ZERO, "{mode}");
+            // `inc $4000` at `$e000` and `jmp` at `$e003`, turn about.
+            for _ in 0..6 {
+                let before = pc(&target);
+                assert!(before == 0xe000 || before == 0xe003, "{mode}: {before:#x}");
+                let stop = target.step(mos).expect("a step");
+                assert_eq!((stop.cpu, stop.kind), (mos, StopKind::Trap));
+                assert_eq!(pc(&target), before ^ 3, "{mode}: one instruction");
+            }
+        }
+        assert!(deferred, "{mode}: no slice ended inside a round");
+    }
 }
 
 #[test]

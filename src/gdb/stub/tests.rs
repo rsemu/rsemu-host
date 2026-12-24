@@ -23,6 +23,8 @@ struct FakeTarget {
     hit_kind: WatchKind,
     /// How many times the session said the client had gone.
     gone: usize,
+    /// How many times the session asked for the machine to be settled.
+    settled: usize,
     steps: usize,
     resumed: usize,
     began: usize,
@@ -88,6 +90,7 @@ impl FakeTarget {
             hit: None,
             hit_kind: WatchKind::Write,
             gone: 0,
+            settled: 0,
             steps: 0,
             resumed: 0,
             began: 0,
@@ -246,6 +249,13 @@ impl DebugTarget for FakeTarget {
     }
     fn begin_resume(&mut self) {
         self.began += 1;
+    }
+    fn settle(&mut self) -> TargetResult<Option<Stop>> {
+        self.settled += 1;
+        Ok(self.hit.take().map(|(stop, kind)| {
+            self.hit_kind = kind;
+            stop
+        }))
     }
     fn set_debug_halted(&mut self, halted: bool) {
         self.halted.push(halted);
@@ -806,6 +816,52 @@ fn ctrl_c_while_running_stops_with_sigint() {
     stub.drive(&mut target, &mut out);
     assert_eq!(payload(&String::from_utf8_lossy(&out)), "T02thread:1;");
     assert!(!stub.is_running());
+}
+
+#[test]
+fn ctrl_c_settles_the_target_and_reports_a_stop_met_on_the_way() {
+    // The run ends at the interrupt, and the client reads registers and
+    // steps next: the target is asked to stand where its clock says before
+    // the stop reply goes out.
+    let (mut stub, mut target) = (Stub::new(), FakeTarget::new());
+    ask(&mut stub, &mut target, b"c");
+    let mut out = Vec::new();
+    stub.drive(&mut target, &mut out);
+    assert_eq!(
+        (target.resumed, target.settled),
+        (1, 0),
+        "a slice settles nothing"
+    );
+    stub.on_event(Event::Interrupt, &mut target, &mut out);
+    stub.drive(&mut target, &mut out);
+    assert_eq!(payload(&String::from_utf8_lossy(&out)), "T02thread:1;");
+    assert_eq!((target.resumed, target.settled), (1, 1));
+
+    // A watched access the target makes while settling is the one stop
+    // reply the client gets, in place of the interrupt and not beside it.
+    ask(&mut stub, &mut target, b"c");
+    target.hit = Some((
+        Stop {
+            cpu: 1,
+            kind: StopKind::Watchpoint { addr: 0x40 },
+        },
+        WatchKind::Read,
+    ));
+    let mut out = Vec::new();
+    stub.on_event(Event::Interrupt, &mut target, &mut out);
+    stub.drive(&mut target, &mut out);
+    assert_eq!(
+        payload(&String::from_utf8_lossy(&out)),
+        "T05thread:2;rwatch:40;"
+    );
+    assert!(!stub.is_running());
+    assert_eq!((target.resumed, target.settled), (1, 2));
+    // The interrupt is spent: the next continue runs.
+    ask(&mut stub, &mut target, b"c");
+    let mut out = Vec::new();
+    stub.drive(&mut target, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(target.resumed, 2);
 }
 
 /// The GDB manual, "Interrupts": "Interrupts received while the program

@@ -41,7 +41,9 @@ use crate::common::host::gdb::stub::Stub;
 use crate::common::host::gdb::{DebugTarget, MachineTarget, WatchKind};
 use crate::common::machine::{BuildOptions, Machine, build, catalog};
 use rsemu_core::Captured;
+use rsemu_core::clock::GlobalTime;
 use rsemu_core::exec::observe::AccessKinds;
+use rsemu_core::sched::ThreadingMode;
 
 // ---------------------------------------------------------------------------
 // A session with no socket
@@ -1456,6 +1458,16 @@ const M_DATA: u32 = 0x2000_0000;
 
 /// Build an M-profile board, keeping the core.
 fn arm_m(part: &str, extra: &str, tag: &str) -> (Machine, Arc<rsemu_cpu_arm::v7m::ArmV7m>) {
+    arm_m_under(ThreadingMode::Deterministic, part, extra, tag)
+}
+
+/// [`arm_m`], on a scheduler in `mode`.
+fn arm_m_under(
+    mode: ThreadingMode,
+    part: &str,
+    extra: &str,
+    tag: &str,
+) -> (Machine, Arc<rsemu_cpu_arm::v7m::ArmV7m>) {
     use rsemu_cpu_arm::v7m::ArmV7m;
 
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
@@ -1466,9 +1478,11 @@ fn arm_m(part: &str, extra: &str, tag: &str) -> (Machine, Arc<rsemu_cpu_arm::v7m
         kept.push(&cpu);
         Ok(cpu)
     });
-    let options = BuildOptions::new()
+    let mut options = BuildOptions::new()
         .with_classes(catalog::classes())
         .with_bindings(bindings);
+    options.realize.scheduler.mode = mode;
+    options.realize.scheduler.workers = 2;
     let registry = catalog::registry().expect("a registry");
     let source = M_BOARD.replace("PART", part).replace("EXTRA", extra);
     let machine = build(&format!("gdb-watch-m.{tag}"), &source, &registry, &options)
@@ -1640,37 +1654,154 @@ fn an_armv6m_and_an_armv8m_part_are_observed_as_a_cortex_m4_is() {
 
 #[test]
 fn a_step_after_a_free_run_is_one_instruction() {
-    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "step-after-run");
+    // Under both schedulers: what a free run leaves deferred is the
+    // scheduler's, and `parallel` runs the same rounds on other threads.
+    for mode in [ThreadingMode::Deterministic, ThreadingMode::Parallel] {
+        let (mut machine, core) = arm_m_under(mode, r#"part = "cortex-m4""#, "", "step-after-run");
+        assert_eq!(machine.threading_mode(), mode);
+        let mut gdb = m_session(&mut machine, &M_LOOP, &[]);
+        core.set_reg(0, M_DATA);
+        let next = |pc: u64| if pc == M_CODE + 4 { M_CODE } else { pc + 2 };
+
+        // Stepping takes the session off the scheduler's quantum grid by a
+        // few cycles, and a free slice ends ten milliseconds on from
+        // wherever it began: inside a round, which the machine does not
+        // start. Unsettled, the core stood that far behind virtual time
+        // when the run was interrupted and the step after it — one tick —
+        // ran it all: several instructions, by however long had been
+        // stepped.
+        let mut deferred = false;
+        for stepped in [5, 40] {
+            for _ in 0..stepped {
+                assert_eq!(gdb.ask("s"), "T05thread:1;");
+            }
+            // The run, a slice at a time, and then Ctrl-C: the machine is
+            // behind its clock until the interrupt is answered and level
+            // with it after.
+            assert!(Session::payload(&gdb.tell("c")).is_none());
+            assert!(gdb.run(2).is_none());
+            deferred |= gdb.target.machine().deferred() != GlobalTime::ZERO;
+            let mut out = Vec::new();
+            gdb.stub
+                .on_event(Event::Interrupt, &mut gdb.target, &mut out);
+            assert_eq!(gdb.run(1).as_deref(), Some("T02thread:1;"));
+            assert_eq!(gdb.target.machine().deferred(), GlobalTime::ZERO);
+            for _ in 0..7 {
+                let (pc, cycles) = (gdb.pc(0), core.cycles());
+                assert_eq!(gdb.ask("s"), "T05thread:1;");
+                assert_eq!(
+                    gdb.pc(0),
+                    next(pc),
+                    "{mode}: after {stepped} steps and a run"
+                );
+                assert!(core.cycles() - cycles <= 3, "one instruction's cycles");
+            }
+        }
+        assert!(deferred, "{mode}: no slice ended inside a round");
+        // The same with a watchpoint armed for the run, which is the run
+        // that returns on the instruction: the step after its stop is the
+        // branch.
+        assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
+        assert_eq!(gdb.pc(0), M_CODE + 4, "{mode}");
+        assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+        for _ in 0..7 {
+            let pc = gdb.pc(0);
+            assert_eq!(gdb.ask("s"), "T05thread:1;");
+            assert_eq!(gdb.pc(0), next(pc), "{mode}");
+        }
+    }
+}
+
+/// Leave `gdb`'s machine behind its clock, as a free slice that ends inside
+/// a scheduling round does, and say by how much.
+fn run_past_a_round(gdb: &mut Session<'_>) -> GlobalTime {
+    let machine = gdb.target.machine_mut();
+    // Not a whole number of anything the scheduler counts in.
+    let deadline = machine
+        .now()
+        .saturating_add(GlobalTime::from_nanos(10_012_345));
+    machine.run_until(deadline).expect("the machine runs");
+    let deferred = machine.deferred();
+    assert_ne!(
+        deferred,
+        GlobalTime::ZERO,
+        "the deadline fell on a boundary"
+    );
+    deferred
+}
+
+#[test]
+fn a_watched_access_met_while_settling_is_what_the_client_is_told() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "settle-stop");
     let mut gdb = m_session(&mut machine, &M_LOOP, &[]);
     core.set_reg(0, M_DATA);
     let next = |pc: u64| if pc == M_CODE + 4 { M_CODE } else { pc + 2 };
 
-    // Stepping takes the session off the scheduler's quantum grid by a few
-    // cycles. A free run from there used to end with the core that many
-    // cycles behind virtual time, and the step after it — one tick — ran
-    // them all: several instructions, by however long had been stepped.
-    for stepped in [5, 40] {
-        for _ in 0..stepped {
-            assert_eq!(gdb.ask("s"), "T05thread:1;");
-        }
-        gdb.runs_on(2);
-        for _ in 0..7 {
-            let (pc, cycles) = (gdb.pc(0), core.cycles());
-            assert_eq!(gdb.ask("s"), "T05thread:1;");
-            assert_eq!(gdb.pc(0), next(pc), "after {stepped} steps and a run");
-            assert!(core.cycles() - cycles <= 3, "one instruction's cycles");
-        }
-    }
-    // The same with a watchpoint armed for the run, which is the run that
-    // returns on the instruction: the step after its stop is the branch.
+    // Ctrl-C on a run whose deferred instructions store to a watched word.
+    // Settling stops on the first of them, so the interrupt is answered
+    // with the watchpoint: one stop reply, the core on the instruction,
+    // and the rest still deferred.
+    let owed = run_past_a_round(&mut gdb);
     assert_eq!(gdb.ask("Z2,20000004,4"), "OK");
+    assert!(Session::payload(&gdb.tell("c")).is_none());
+    let mut out = Vec::new();
+    gdb.stub
+        .on_event(Event::Interrupt, &mut gdb.target, &mut out);
+    let cycles = core.cycles();
+    assert_eq!(gdb.run(1).as_deref(), Some("T05thread:1;watch:20000004;"));
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert!(
+        core.cycles() - cycles <= 6,
+        "the first store, and no further"
+    );
+    let left = gdb.target.machine().deferred();
+    assert!(
+        left != GlobalTime::ZERO && left < owed,
+        "{left:?} of {owed:?}"
+    );
+    // The interrupt was spent on that stop: nothing is owed to the next
+    // resume but what the guest does.
+    //
+    // A step from there carries on settling and is stopped the same way,
+    // by the next store and not after one instruction.
+    assert_eq!(gdb.ask("s"), "T05thread:1;watch:20000004;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    assert!(gdb.target.machine().deferred() < left);
+    // So is a continue, which with a watchpoint only is a free run.
     assert_eq!(gdb.cont(), "T05thread:1;watch:20000004;");
+    assert_eq!(gdb.pc(0), M_CODE + 4);
+    // With the watchpoint gone the step settles what is left and then
+    // steps; after it the machine is level and a step is an instruction.
     assert_eq!(gdb.ask("z2,20000004,4"), "OK");
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.target.machine().deferred(), GlobalTime::ZERO);
     for _ in 0..7 {
-        let pc = gdb.pc(0);
+        let (pc, cycles) = (gdb.pc(0), core.cycles());
         assert_eq!(gdb.ask("s"), "T05thread:1;");
         assert_eq!(gdb.pc(0), next(pc));
+        assert!(core.cycles() - cycles <= 3, "one instruction's cycles");
     }
+
+    // A machine somebody else ran — the monitor's `run`, a front end
+    // between two turns — is settled by the step itself.
+    let owed = run_past_a_round(&mut gdb);
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.target.machine().deferred(), GlobalTime::ZERO);
+    assert!(owed > GlobalTime::ZERO);
+    let (pc, cycles) = (gdb.pc(0), core.cycles());
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), next(pc));
+    assert!(core.cycles() - cycles <= 3);
+    // And by a walk a tick at a time, which a breakpoint makes of a
+    // continue: it starts from a machine that is level, so each of its
+    // ticks is an instruction at most and the breakpoint is not stepped
+    // over.
+    run_past_a_round(&mut gdb);
+    assert_eq!(gdb.ask("Z1,1002,2"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.target.machine().deferred(), GlobalTime::ZERO);
 }
 
 #[test]

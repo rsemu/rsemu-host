@@ -599,6 +599,29 @@ pub trait DebugTarget {
     /// reply. [`step`](DebugTarget::step) does the same.
     fn resume(&mut self) -> TargetResult<Option<Stop>>;
 
+    /// Told that a run is being stopped with no stop of the target's own
+    /// to report — the client sent Ctrl-C, or attached to a machine that
+    /// was running — and asked to leave the machine where a client can
+    /// look at it and step it: every CPU on an instruction boundary, at the
+    /// instant virtual time says, so that the registers read next are the
+    /// machine's and the [`step`](DebugTarget::step) after is one
+    /// instruction.
+    ///
+    /// A target whose [`resume`](DebugTarget::resume) always returns in
+    /// that state has nothing to do, which is the default. A machine may
+    /// have run past instructions it has not executed yet
+    /// ([`Machine::settle`]) and executes them here; a stop that happens on
+    /// the way — a watched access — is returned and is what the client is
+    /// told in place of the interrupt, and any more are kept for the
+    /// resumes that follow, as [`resume`](DebugTarget::resume) keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the machine reported.
+    fn settle(&mut self) -> TargetResult<Option<Stop>> {
+        Ok(None)
+    }
+
     /// Told whether the session currently has the machine stopped.
     ///
     /// Defaults to doing nothing, which is right for a target that is not a
@@ -1347,48 +1370,44 @@ impl<'a> MachineTarget<'a> {
         Self::field(&chunk, counter.offset, counter.bytes).map(Some)
     }
 
-    /// Where a free-running slice ends: the first point of the scheduler's
-    /// quantum grid at least [`FREE_SLICE`] on.
+    /// Bring every processor level with virtual time, and queue a stop for
+    /// each watched access made on the way. Returns whether anything ran.
     ///
-    /// **On the grid, because of what the next packet may be.** A round the
-    /// deadline falls inside is not started by [`Machine::run_until`]:
-    /// virtual time moves to the deadline with nothing executed, and the
-    /// processors make the difference up when they are next run
-    /// ([`Scheduler::run_quantum_until`](rsemu_core::sched::Scheduler::run_quantum_until)).
-    /// A deadline that is merely `now + FREE_SLICE` is off the grid by
-    /// however far the session has been stepped or walked a tick at a time,
-    /// so a client that stepped, continued and interrupted would have every
-    /// processor that far behind — and its next `s`, which is one tick, would
-    /// run all of it: many instructions for one step, and a watchpoint
-    /// reported some instructions after its stop. Rounds end on whole
-    /// multiples of
-    /// [`SchedulerConfig::quantum`](rsemu_core::sched::SchedulerConfig::quantum)
-    /// counted from the origin, so a deadline that is one leaves nothing
-    /// deferred, and the machine a client stops is standing where its clock
-    /// says.
-    fn free_deadline(&self) -> GlobalTime {
-        let want = self.machine.now().saturating_add(FREE_SLICE);
-        let quantum = self.machine.scheduler().config().quantum;
-        // A quantum that is a whole number of nanoseconds has its grid
-        // counted in nanoseconds, which is not quite the same grid: the
-        // scheduler's own rule, repeated.
-        let floor = quantum.as_nanos();
-        if let Some(nanos) = [floor, floor.saturating_add(1)]
-            .into_iter()
-            .find(|n| *n != 0 && GlobalTime::from_nanos(*n) == quantum)
-        {
-            let cell = want.as_nanos() / nanos;
-            return (0..3)
-                .map(|ahead| {
-                    GlobalTime::from_nanos(cell.saturating_add(ahead).saturating_mul(nanos))
-                })
-                .find(|at| *at >= want)
-                .unwrap_or(want);
+    /// **What stands between a free run and a step.** A free-running slice
+    /// ends wherever [`FREE_SLICE`] puts it, which is as a rule inside a
+    /// scheduling round, and [`Machine::run_until`] does not split one:
+    /// virtual time moves to the deadline, the round is not started, and the
+    /// processors make the difference up when they are next run. That is
+    /// right for a run and wrong for what a client does after stopping one:
+    /// its `s`, which is one tick, would run everything deferred — many
+    /// instructions for one step — and the registers it reads first would
+    /// be those of a machine that is not where its clock says.
+    /// [`Machine::settle`] runs exactly what was deferred, to an instruction
+    /// boundary, without moving virtual time, so the stub does not have to
+    /// know the rule rounds end by.
+    ///
+    /// A processor an observed watchpoint stops on the way ends a settle
+    /// early. The stop is queued and this returns with the rest still
+    /// deferred — the machine is on the instruction, which is where the
+    /// client is about to be told it is — and the next call carries on.
+    fn level(&mut self) -> TargetResult<bool> {
+        let mut ran = false;
+        loop {
+            let owed = self.machine.deferred();
+            if !self.machine.settle()? {
+                break;
+            }
+            ran = true;
+            let queued = self.pending.len();
+            self.collect_accesses();
+            // Level, stopped, or — which a scheduler keeping its own rules
+            // does not do — no further on than before.
+            let left = self.machine.deferred();
+            if self.pending.len() != queued || left == GlobalTime::ZERO || left == owed {
+                break;
+            }
         }
-        match quantum.raw() {
-            0 => want,
-            raw => GlobalTime::from_raw(want.raw().div_ceil(raw).saturating_mul(raw)),
-        }
+        Ok(ran)
     }
 
     /// Advance virtual time by one tick of the finest CPU clock domain.
@@ -2440,6 +2459,17 @@ impl DebugTarget for MachineTarget<'_> {
         if let Some(stop) = self.take_pending(|_| true) {
             return Ok(stop);
         }
+        // One tick is one instruction only on a machine that stands where
+        // its clock says. A session's own free run is settled when it is
+        // interrupted (`DebugTarget::settle`); this is for a machine
+        // somebody else ran — the monitor's `run`, a front end between two
+        // turns. A watched access made on the way is what the client is
+        // told, and nothing more runs.
+        if self.level()?
+            && let Some(stop) = self.take_pending(|_| true)
+        {
+            return Ok(stop);
+        }
         let before_pc = self.pc_of(cpu)?;
         let before_retired = self.retired(cpu)?;
         // Where the *other* CPUs stand, so that one of them arriving on a
@@ -2523,6 +2553,11 @@ impl DebugTarget for MachineTarget<'_> {
         self.machine.set_debug_halted(halted);
     }
 
+    fn settle(&mut self) -> TargetResult<Option<Stop>> {
+        self.level()?;
+        Ok(self.take_pending(|_| true))
+    }
+
     fn resume(&mut self) -> TargetResult<Option<Stop>> {
         // A stop already owed to the client is this resume's answer, and
         // nothing runs: see "One stop at a time".
@@ -2532,7 +2567,10 @@ impl DebugTarget for MachineTarget<'_> {
         // Nothing armed: run flat out. This is the case that matters for
         // "attach, look around, continue".
         if self.breakpoints.is_empty() && self.watchpoints.is_empty() {
-            let deadline = self.free_deadline();
+            // Any deadline will do: what a slice that ends inside a
+            // scheduling round leaves deferred is run by the next slice,
+            // or by `level` when the client stops the run.
+            let deadline = self.machine.now().saturating_add(FREE_SLICE);
             if self.observed.is_empty() {
                 self.machine.run_until(deadline)?;
                 return Ok(None);
@@ -2547,6 +2585,16 @@ impl DebugTarget for MachineTarget<'_> {
                 self.machine.run_until(deadline)?;
                 self.collect_accesses();
                 return Ok(self.take_pending(|_| true));
+            }
+        }
+        // A walk a tick at a time starts from a machine that stands where
+        // its clock says, or its first tick is not one instruction. What
+        // was reached on the way there is looked for as after any tick.
+        if self.level()? {
+            self.breakpoint_hits()?;
+            self.poll_watchpoints();
+            if let Some(stop) = self.take_pending(|_| true) {
+                return Ok(Some(stop));
             }
         }
         for _ in 0..FINE_TICKS {

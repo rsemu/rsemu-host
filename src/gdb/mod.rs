@@ -437,7 +437,14 @@ impl GdbServer {
     /// up — that one closes the connection and is reported as
     /// [`Progress::Detached`].
     pub fn poll(&mut self, target: &mut dyn DebugTarget) -> std::io::Result<Progress> {
-        self.accept()?;
+        if self.accept()? {
+            // A machine nobody was debugging has been running free, and
+            // the client's first packets read it and may step it: it is
+            // stood where its clock says first. Nothing is armed without a
+            // client, so there is no stop to meet on the way, and an error
+            // is the machine's to give again at the first resume.
+            let _ = target.settle();
+        }
         let Some(conn) = self.conn.as_mut() else {
             std::thread::sleep(IDLE_SLEEP);
             return Ok(if self.wait_for_attach && !self.detached {
@@ -559,9 +566,9 @@ impl GdbServer {
     }
 
     /// Take a waiting connection, if there is one.
-    fn accept(&mut self) -> std::io::Result<()> {
+    fn accept(&mut self) -> std::io::Result<bool> {
         if self.conn.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         match self.listener.accept() {
             Ok((stream, peer)) => {
@@ -578,10 +585,10 @@ impl GdbServer {
                     pending: Vec::new(),
                     unread: Vec::new(),
                 });
-                Ok(())
+                Ok(true)
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
-            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(()),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(false),
             Err(e) => Err(e),
         }
     }
