@@ -55,6 +55,7 @@ use rsemu_core::exec::observe::{
     AccessKinds, AccessObserver, AccessWatch, MemAccess, Verdict, WatchSet,
 };
 use rsemu_core::machine::Machine;
+use rsemu_core::sched::ThreadingMode;
 use rsemu_core::space::{AddressSpace, MemAttrs, RequesterId};
 use rsemu_core::state::{ChunkReader, MachineShape, StateReader, StateWriter};
 
@@ -2610,8 +2611,14 @@ impl DebugTarget for MachineTarget<'_> {
             // of the round the core stopped in, on the instruction. With
             // more than one CPU the others would be up to a quantum past
             // it, so that machine is walked a tick at a time below, as it
-            // is for a breakpoint.
-            if self.cpus.len() == 1 {
+            // is for a breakpoint. So is one on a scheduler whose rounds a
+            // core cannot close where it stops (`Machine::attach_access_watch`,
+            // "Where exactly the machine stops"): the round would run out,
+            // virtual time with it, and the core be left that far behind
+            // its clock — which no settling makes up, and the step after
+            // the stop would: a quantum of instructions for one `s`.
+            if self.cpus.len() == 1 && self.machine.threading_mode() == ThreadingMode::Deterministic
+            {
                 self.machine.run_until(deadline)?;
                 self.collect_accesses();
                 return Ok(self.take_pending(|_| true));

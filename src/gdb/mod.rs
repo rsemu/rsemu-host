@@ -186,8 +186,11 @@
 //! * **Speed.** With only observed watchpoints armed, a machine with one CPU
 //!   runs in whole slices and the run returns on the instruction; a
 //!   translating engine interprets while it is watched. With several CPUs, or
-//!   with a breakpoint or a polled watchpoint armed as well, the machine is
-//!   walked a tick at a time so that every CPU is on the instruction.
+//!   with a breakpoint or a polled watchpoint armed as well, or under the
+//!   `parallel` scheduler — where a core cannot close its round on the
+//!   instruction it stops at, and would be left a round behind its clock —
+//!   the machine is walked a tick at a time so that every CPU is on the
+//!   instruction.
 //!   A slice of free running is ten milliseconds of virtual time from
 //!   wherever it began and is run with
 //!   [`Machine::run_until`](rsemu_core::machine::Machine::run_until), so

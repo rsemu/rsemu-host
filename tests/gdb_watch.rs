@@ -1706,9 +1706,10 @@ fn a_step_after_a_free_run_is_one_instruction() {
         assert_eq!(gdb.pc(0), M_CODE + 4, "{mode}");
         assert_eq!(gdb.ask("z2,20000004,4"), "OK");
         for _ in 0..7 {
-            let pc = gdb.pc(0);
+            let (pc, cycles) = (gdb.pc(0), core.cycles());
             assert_eq!(gdb.ask("s"), "T05thread:1;");
             assert_eq!(gdb.pc(0), next(pc), "{mode}");
+            assert!(core.cycles() - cycles <= 3, "{mode}: one instruction");
         }
     }
 }
