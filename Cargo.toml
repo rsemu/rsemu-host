@@ -55,9 +55,11 @@ rsemu-bus = { version = "0.2", features = ["bus-usb"] }
 # answers the identity from `debug_translate` while its MMU is off, which is
 # what tests/gdb_watch.rs asserts the memory map is offered for. 0.4.21 is
 # where all three stop *before* an access (`Device::access_refuse_kinds`),
-# which is the convention that file asserts of them.
-rsemu-cpu-arm = { version = "0.4.21", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
-rsemu-cpu-x86 = { version = "0.4.9", features = ["cpu-x86"] }
+# which is the convention that file asserts of them. 0.4.22 is where the
+# M-profile core says which bit-band alias windows it decodes in `rsemu-core`'s
+# terms (`ExportId::BIT_BAND`), which is what the stub asks.
+rsemu-cpu-arm = { version = "0.4.22", features = ["cpu-arm-v7m", "cpu-arm-v6m", "cpu-arm-v8m", "cpu-arm-a64", "cpu-arm-aprofile", "cpu-arm-aprofile-vfp"] }
+rsemu-cpu-x86 = { version = "0.4.10", features = ["cpu-x86"] }
 rsemu-cpu-mos6502 = { version = "0.2", features = ["cpu-mos6502"] }
 rsemu-cpu-riscv = { version = "0.2", features = ["cpu-riscv"] }
 rsemu-dev-platform = { version = "0.2", features = ["machine-riscv-virt", "cpu-riscv-lift", "jit"] }

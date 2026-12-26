@@ -49,6 +49,7 @@ use ::core::fmt::Write as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use rsemu_core::bitband::BitBands;
 use rsemu_core::clock::GlobalTime;
 use rsemu_core::device::DeviceClass;
 use rsemu_core::exec::observe::{
@@ -769,9 +770,10 @@ struct Cpu {
     /// The bits of an address this processor compares a watchpoint on: all
     /// of them, or all but the top byte ([`TAG_MASK`]) on AArch64.
     compared: u64,
-    /// Whether this is an M-profile Arm core, whose bus matrix may decode
-    /// the bit-band alias windows ([`BIT_BANDS`]).
-    m_profile: bool,
+    /// The bit-band alias windows this core decodes, as it publishes them
+    /// ([`BitBands::of`]): `None` for a core that has none. Asked once,
+    /// because the answer is fixed when the core is built.
+    bit_bands: Option<BitBands>,
     /// What this processor's access observer has seen and not yet been
     /// asked about.
     tap: Arc<AccessTap>,
@@ -881,70 +883,30 @@ impl Observed {
 /// canonical, the access faults, and a faulting access is never reported.
 const TAG_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 
-/// The two bit-band regions of an M-profile address map and the alias window
-/// of each: `(region, alias)`. A megabyte of SRAM at `0x20000000` and one of
-/// peripherals at `0x40000000`, each bit of which is also a word of its own
-/// thirty-two megabytes higher (ARMv7-M ARM, DDI 0403E.b, B3.1 "The system
-/// address map"; the Cortex-M3 and Cortex-M4 TRMs, "Bit-banding"):
-/// bit `n` of the byte at `region + b` is the word at
-/// `alias + b * 32 + n * 4`.
-///
-/// # What the stub does about them
-///
-/// A core that bit-bands reports the access at the **alias** address, as its
-/// own comparators would see it — which is not the address a client watching
-/// the variable gave. `watch flags` on firmware that sets its flags through
-/// the alias would never be hit. So on an M-profile core a watchpoint whose
-/// range lies in a bit-band region is armed on the alias words of its bytes
-/// as well, and an access to one of those is reported at the address of the
-/// *byte holding the bit* — byte-exact, though the core's read-modify-write
-/// is of the whole word, because the other three bytes are written back
-/// unchanged and a watchpoint on one of them has nothing to show. The kind
-/// is the alias access's: a store to the alias is a write and not a read,
-/// although the core reads the word to make it.
-///
-/// Not the other way about: a watchpoint set on an alias address is hit by
-/// an access to that alias and not by one to the word behind it.
-///
-/// Whether a part *has* the windows is the core's to know (a Cortex-M3 or
-/// -M4 does; a Cortex-M7, every ARMv6-M and every Armv8-M part does not, and
-/// an Armv8-M SoC may have peripherals at `0x42000000`). The core says so
-/// from `rsemu-cpu-arm` 0.4.20, but as a
-/// [`Device::export`](rsemu_core::device::Device::export) whose number and
-/// whose answer's type are both that crate's, and this one depends on no
-/// CPU family: everything it knows of a core reaches it through
-/// `rsemu-core` — the register map the catalog hands over, the methods of
-/// `Device`. Asking by the bare number would be no better than what is
-/// here, because an older core that bit-bands answers nothing just as a
-/// part without the windows does. So until the question has a number and a
-/// plain answer in `rsemu-core`, what stands in for it is the bus: the
-/// alias is decoded by the core before the bus is reached, so a board gives
-/// a bit-banding part nothing there, and an access to an address with
-/// nothing mapped, on a part without the windows, faults and is not
-/// reported. **A watched byte's alias words are taken for aliases exactly
-/// when nothing is mapped over them** (`MachineTarget::alias_spans`), which
-/// is wrong in one corner: a part without the windows on a bus that answers
-/// an unmapped access rather than faulting it.
-const BIT_BANDS: [(u64, u64); 2] = [(0x2000_0000, 0x2200_0000), (0x4000_0000, 0x4200_0000)];
-/// The length of a bit-band region; its alias window is thirty-two times it.
-const BIT_BAND_LEN: u64 = 0x10_0000;
-/// The target-description feature that says a register map is an M-profile
-/// core's (GDB manual, "ARM Features").
-const M_PROFILE_FEATURE: &str = "org.gnu.gdb.arm.m-profile";
-
-/// The byte a bit-band alias address names a bit of, if `address` is in an
-/// alias window.
-const fn bit_band_byte(address: u64) -> Option<u64> {
-    let mut i = 0;
-    while i < BIT_BANDS.len() {
-        let (region, alias) = BIT_BANDS[i];
-        if address >= alias && address - alias < BIT_BAND_LEN * 32 {
-            return Some(region + (address - alias) / 32);
-        }
-        i += 1;
-    }
-    None
-}
+// # Bit-banding
+//
+// An M-profile part that bit-bands gives every bit of two regions of its
+// address map a word of its own in an alias window, and reports an access
+// made through one at the **alias** address ([`rsemu_core::bitband`]) —
+// which is not the address a client watching the variable gave. `watch
+// flags` on firmware that sets its flags through the alias would never be
+// hit. So a watchpoint whose range lies in a bit-band region is armed on
+// the alias words of its bytes as well, and an access to one of those is
+// reported at the address of the *byte holding the bit* — byte-exact,
+// though the core's read-modify-write is of the whole word, because the
+// other three bytes are written back unchanged and a watchpoint on one of
+// them has nothing to show. The kind is the alias access's: a store to the
+// alias is a write and not a read, although the core reads the word to
+// make it.
+//
+// Not the other way about: a watchpoint set on an alias address is hit by
+// an access to that alias and not by one to the word behind it.
+//
+// Whether a part has the windows, and where, is the core's to know and the
+// core is asked: [`BitBands::of`] reads what it publishes as
+// `ExportId::BIT_BAND`, once, when the target is built (`Cpu::bit_bands`).
+// A core that publishes nothing has no alias, whatever its bus does with
+// those addresses, and nothing here knows a window's address.
 
 /// How many accesses a tap keeps between two looks at it.
 ///
@@ -969,6 +931,11 @@ struct Seen {
     /// the processor is past it — or past the exception delivery it was
     /// part of.
     refused: bool,
+    /// Whether it came through the watch's before-set — offered, and then
+    /// refused or not — rather than through the set of accesses reported
+    /// once made. The two are told apart because while an instruction is
+    /// let through a range can be in both (`MachineTarget::rearm`).
+    offered: bool,
 }
 
 /// The observer of one processor's watched accesses: it keeps each and
@@ -1021,6 +988,7 @@ impl AccessObserver for AccessTap {
             width: access.width(),
             pc: access.pc(),
             refused: false,
+            offered: false,
         });
         Verdict::Stop
     }
@@ -1032,6 +1000,7 @@ impl AccessObserver for AccessTap {
             width: access.width(),
             pc: access.pc(),
             refused: access.can_refuse(),
+            offered: true,
         });
         Verdict::Stop
     }
@@ -1084,6 +1053,11 @@ struct Passed {
     pc: u64,
     /// Its retirement counter then, if it has one.
     retired: Option<u64>,
+    /// The watchpoint it was stopped for, which the instruction is not
+    /// reported for again. The *other* watchpoints it can be stopped
+    /// before are, if the instruction goes on to touch them: see
+    /// `MachineTarget::rearm`.
+    watch: Observed,
 }
 
 /// An armed breakpoint: an address, and which `Z` packet set it.
@@ -1116,9 +1090,9 @@ struct Breakpoint {
 /// before the access where it can, after it where it cannot (see "Before
 /// the access" below) — so no other instruction has run, and a machine with
 /// one CPU runs at full speed until then. On an M-profile Arm
-/// core a watchpoint in a bit-band region is hit through the alias of its
-/// bytes as well (the two bit-band regions and their alias windows, in this
-/// file's constants, say how and how far that can be trusted).
+/// core that bit-bands, a watchpoint in a bit-band region is hit through the
+/// alias of its bytes as well: the core says which windows it decodes
+/// ([`rsemu_core::bitband`]), and one that says nothing has none.
 ///
 /// On every other processor `Z2` is honoured the way a breakpoint is: the
 /// watched bytes are read (with [`MemAttrs::debug`] set, so the read itself
@@ -1161,12 +1135,25 @@ struct Breakpoint {
 /// What follows from stopping short:
 ///
 /// * **An instruction that makes several accesses is stopped at the first
-///   that is watched**, and is then let through whole. A second watchpoint
-///   the same instruction would have hit is not reported, as it is not on
-///   hardware; where the core stops after the access each is a stop.
-///   Accesses the instruction made *before* the one it was refused have
-///   happened and stand — the first word of a pair store — and are made
-///   again when it is let through.
+///   that is watched**, and is then let through whole. Accesses the
+///   instruction made *before* the one it was refused have happened and
+///   stand — the first word of a pair store — and are made again when it
+///   is let through.
+/// * **A second watchpoint the instruction goes on to hit is a second
+///   stop, after it.** Let through, the instruction is refused nothing, so
+///   for that one instruction the *other* watchpoints are armed as accesses
+///   reported once made (`rearm`): the processor stops past the
+///   instruction and the stop names the second watchpoint. Hardware would
+///   say nothing — one debug exception an instruction, one address — but
+///   on hardware it is the debugger that steps the instruction, watchpoints
+///   out, and looks for itself; when the stub does the stepping, with the
+///   watchpoints in, it is the only one placed to see the access, and a
+///   stop reply has room for one address (GDB manual, "Stop Reply
+///   Packets"), so it is a reply of its own. The watchpoint the
+///   instruction was stopped for is not reported again, whatever else of
+///   it the instruction touches, and nor is an access that watchpoint
+///   covers under the name of another. A client that takes its
+///   watchpoints out to step has nothing armed and hears nothing.
 /// * **What a core cannot be stopped short of is reported after it.** The
 ///   frame an M-profile core pushes on exception entry is not an
 ///   instruction it can abandon: the same watchpoint stops it with the
@@ -1274,7 +1261,7 @@ impl<'a> MachineTarget<'a> {
                 } else {
                     u64::MAX
                 },
-                m_profile: arch.features.iter().any(|f| f.name == M_PROFILE_FEATURE),
+                bit_bands: BitBands::of(entry.device().as_ref()),
                 tap: Arc::new(AccessTap::default()),
             });
         }
@@ -1810,56 +1797,26 @@ impl<'a> MachineTarget<'a> {
     }
 
     /// The bit-band alias words of `watch`'s bytes as `cpu` reaches them:
-    /// up to one inclusive range per bit-band region, and none on a core
-    /// that is not M-profile or where the board maps something there. See
-    /// [`BIT_BANDS`] for why the bus is what is asked.
-    fn alias_spans(&self, cpu: usize, watch: &Observed) -> [Option<(u64, u64)>; 2] {
-        let mut spans = [None; 2];
-        let Some(entry) = self.cpus.get(cpu).filter(|entry| entry.m_profile) else {
-            return spans;
-        };
-        for (slot, (region, alias)) in spans.iter_mut().zip(BIT_BANDS) {
-            let first = watch.addr.max(region);
-            let last = watch.last().min(region + BIT_BAND_LEN - 1);
-            if first > last {
-                continue;
-            }
-            let span = (
-                alias + (first - region) * 32,
-                alias + (last - region) * 32 + 31,
-            );
-            // A view that cannot be had without waiting is answered as a
-            // board with something there: no alias is the answer that
-            // cannot report an access nobody made to the watched bytes.
-            let free = self
-                .space(entry)
-                .ok()
-                .and_then(|space| space.try_view())
-                .is_some_and(|view| {
-                    view.flat_view().entries().iter().all(|flat| {
-                        flat.is_empty()
-                            || flat.start() > span.1
-                            || flat.start().saturating_add(flat.len() - 1) < span.0
-                    })
-                });
-            if free {
-                *slot = Some(span);
-            }
-        }
-        spans
+    /// one inclusive range per window whose region the watch touches, and
+    /// none on a core that publishes no windows.
+    fn alias_spans(
+        &self,
+        cpu: usize,
+        watch: &Observed,
+    ) -> [Option<(u64, u64)>; BitBands::MAX_WINDOWS] {
+        self.cpus
+            .get(cpu)
+            .and_then(|entry| entry.bit_bands)
+            .map_or([None; BitBands::MAX_WINDOWS], |bands| {
+                bands.alias_spans(watch.addr, watch.last())
+            })
     }
 
     /// Whether an access by `cpu` at `address` is to a bit-band alias of a
     /// byte `watch` covers, and if so that byte's address.
     fn aliased(&self, cpu: usize, watch: &Observed, address: u64) -> Option<u64> {
-        let byte = bit_band_byte(address)?;
-        ((watch.addr..=watch.last()).contains(&byte)
-            && self
-                .alias_spans(cpu, watch)
-                .iter()
-                .flatten()
-                .any(|span| (span.0..=span.1).contains(&address)))
-        .then_some(byte)
+        let (byte, _bit) = self.cpus.get(cpu)?.bit_bands?.target(address)?;
+        (watch.addr..=watch.last()).contains(&byte).then_some(byte)
     }
 
     /// Give every CPU the watch its observed watchpoints add up to.
@@ -1873,37 +1830,61 @@ impl<'a> MachineTarget<'a> {
     /// exception pushes — is offered through it all the same and is not
     /// lost (see [`AccessTap`]).
     ///
-    /// Called only when the list changed: attaching throws a translating
-    /// engine's blocks away, and a target with no observed watchpoint never
-    /// touches a core. Returns whether every core accepted.
+    /// **While a processor is let through an instruction** it was stopped
+    /// before (`passed`), nothing of that instruction is refused, so the
+    /// before-set says nothing of what else it touches. For that long the
+    /// *other* watchpoints of the before-set are in the set of accesses
+    /// reported once made as well: an instruction that goes on to a second
+    /// watchpoint is stopped past it, and that is a stop of its own (see
+    /// "Before the access" on [`MachineTarget`]). The watchpoint the
+    /// processor was stopped for is left out, so the access the client has
+    /// been told about is not told again. Left in place once the pass is
+    /// spent, the extra ranges hear nothing: a refused access is not made.
+    ///
+    /// Called only when the list changed, or which watchpoint a processor
+    /// is being let past: attaching throws a translating engine's blocks
+    /// away, and a target with no observed watchpoint never touches a
+    /// core. Returns whether every core accepted.
     fn rearm(&mut self) -> bool {
         let mut accepted = true;
         for index in 0..self.cpus.len() {
             let compared = self.cpus[index].compared;
+            let passing = self.passed[index].map(|pass| pass.watch);
+            let reports = self.observable(index);
             let mut after = WatchSet::new();
             let mut before = WatchSet::new();
             for watch in &self.observed {
                 if !self.shares_space(watch.cpu, index) {
                     continue;
                 }
-                let set = if self.stops_before(index, watch.kind) {
-                    &mut before
-                } else {
-                    &mut after
-                };
-                let (first, last) = watch.bounds(compared);
-                if compared == u64::MAX || watch.spans_tags(compared) {
-                    set.watch(watch.kind.accesses(), watch.addr..=watch.last());
-                } else {
-                    // Every value of the bits this processor does not
-                    // compare: see `TAG_MASK`.
-                    for tag in 0..=u64::from(u8::MAX) {
-                        let tag = tag << TAG_MASK.trailing_ones();
-                        set.watch(watch.kind.accesses(), first | tag..=last | tag);
+                let spans = self.alias_spans(index, watch);
+                let arm = |set: &mut WatchSet| {
+                    let (first, last) = watch.bounds(compared);
+                    if compared == u64::MAX || watch.spans_tags(compared) {
+                        set.watch(watch.kind.accesses(), watch.addr..=watch.last());
+                    } else {
+                        // Every value of the bits this processor does not
+                        // compare: see `TAG_MASK`.
+                        for tag in 0..=u64::from(u8::MAX) {
+                            let tag = tag << TAG_MASK.trailing_ones();
+                            set.watch(watch.kind.accesses(), first | tag..=last | tag);
+                        }
                     }
+                    for (first, last) in spans.into_iter().flatten() {
+                        set.watch(watch.kind.accesses(), first..=last);
+                    }
+                };
+                if !self.stops_before(index, watch.kind) {
+                    arm(&mut after);
+                    continue;
                 }
-                for (first, last) in self.alias_spans(index, watch).into_iter().flatten() {
-                    set.watch(watch.kind.accesses(), first..=last);
+                arm(&mut before);
+                // A core that could refuse a kind and not report it would
+                // refuse the whole watch: it is left as it was.
+                if passing.is_some_and(|held| !self.same_watch(&held, watch))
+                    && reports.contains(watch.kind.accesses())
+                {
+                    arm(&mut after);
                 }
             }
             let tap = Arc::clone(&self.cpus[index].tap);
@@ -1950,6 +1931,7 @@ impl<'a> MachineTarget<'a> {
         let mut stopped_before = false;
         for cpu in 0..self.cpus.len() {
             let compared = self.cpus[cpu].compared;
+            let passing = self.passed[cpu].map(|pass| pass.watch);
             let mut claimed: Vec<Observed> = Vec::new();
             for access in self.cpus[cpu].tap.take() {
                 let wanted = AccessKinds::of(access.kind);
@@ -1970,6 +1952,18 @@ impl<'a> MachineTarget<'a> {
                     // access and now. The core has stopped all the same.
                     continue;
                 };
+                // An access heard of once made, of a watchpoint this
+                // processor is stopped before: the instruction was let
+                // through (`rearm`). It is a stop for any watchpoint but
+                // the one the instruction was let through for — that
+                // access is the one the client was told of before it was
+                // made, and an access is named for one watchpoint.
+                if !access.offered
+                    && self.stops_before(cpu, watch.kind)
+                    && passing.is_none_or(|held| self.same_watch(&held, &watch))
+                {
+                    continue;
+                }
                 let stop = Stop {
                     cpu,
                     kind: StopKind::Watchpoint { addr },
@@ -2039,8 +2033,10 @@ impl<'a> MachineTarget<'a> {
     /// client's register or memory write reloads a core and a reload
     /// disarms its pass.
     fn release(&mut self) {
+        let mut changed = false;
         for cpu in 0..self.cpus.len() {
             let device = self.cpus[cpu].device;
+            let was = self.passed[cpu].map(|pass| pass.watch);
             if let Some(hold) = self.held[cpu].take() {
                 let here = self.pc_of(cpu).ok() == Some(hold.pc);
                 let armed = here && self.armed(&hold.watch);
@@ -2048,6 +2044,7 @@ impl<'a> MachineTarget<'a> {
                 self.passed[cpu] = armed.then(|| Passed {
                     pc: hold.pc,
                     retired: self.retired(cpu).ok().flatten(),
+                    watch: hold.watch,
                 });
             } else if let Some(pass) = self.passed[cpu] {
                 let retired = self.retired(cpu).ok().flatten();
@@ -2059,6 +2056,13 @@ impl<'a> MachineTarget<'a> {
                     self.passed[cpu] = None;
                 }
             }
+            changed |= was != self.passed[cpu].map(|pass| pass.watch);
+        }
+        // Which watchpoint a processor is let past decides what else its
+        // instruction is reported for, and that is in the watch: `rearm`.
+        // With one watchpoint there is nothing else.
+        if changed && self.observed.len() > 1 {
+            let _ = self.rearm();
         }
     }
 

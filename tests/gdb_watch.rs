@@ -20,8 +20,14 @@
 //!   `rsemu-cpu-arm` 0.4.21, and the **x86** core after it. So the Arm
 //!   tests assert a program counter on the instruction, memory and
 //!   registers as they were, and a step from the stop that is that one
-//!   instruction and is not reported again; the x86 tests assert what they
-//!   always did; and "Two conventions" has both on one bus;
+//!   instruction and is not reported again — unless it goes on to a second
+//!   watchpoint, which is a stop of its own past the instruction; the x86
+//!   tests assert what they always did; and "Two conventions" has both on
+//!   one bus;
+//! * **bit-banding** is asked of the core (`rsemu_core::bitband`, published
+//!   by the M-profile core from `rsemu-cpu-arm` 0.4.22): a Cortex-M4 is hit
+//!   through the alias, and a part that publishes no windows is not,
+//!   whatever its board maps there and whatever its bus answers;
 //! * a **6502** reports nothing, so `Z2` is still a poll that sees a byte
 //!   change and `Z3`/`Z4` still get the empty reply.
 //!
@@ -520,6 +526,19 @@ fn an_a64_pair_store_stopped_at_its_second_word_is_one_stop_and_is_made_whole() 
         last = now;
     }
     assert_eq!(gdb.ask("m1000,10"), "11111111111111117777777777777777");
+    assert_eq!(gdb.ask("z4,1000,10"), "OK");
+
+    // A watchpoint on each word: stopped before the first, and the second
+    // store — made when the instruction is let through — is the other
+    // watchpoint's and a stop of its own, past the `stp`.
+    assert_eq!(gdb.ask("Z2,1000,8"), "OK");
+    assert_eq!(gdb.ask("Z2,1008,8"), "OK");
+    for round in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:1000;", "round {round}");
+        assert_eq!(gdb.pc(0), 0x04);
+        assert_eq!(gdb.cont(), "T05thread:1;watch:1008;", "round {round}");
+        assert_eq!(gdb.pc(0), 0x08, "past the `stp`");
+    }
 }
 
 #[test]
@@ -1884,11 +1903,12 @@ fn one_x86_instruction_that_hits_two_watchpoints_is_two_stops() {
 
 /// A Cortex-M with RAM at zero — the vector table and the code, writable
 /// from the debugger — and RAM at `0x20000000`, the bit-band region.
-/// `PART` and `EXTRA` are the test's to fill in.
+/// `PART` and `EXTRA` are the test's to fill in, and `SPACE` is the bus's
+/// properties.
 const M_BOARD: &str = r#"
 machine "gdb-watch-m" {
   osc hclk = 168000000 Hz
-  space mem { width = 32 }
+  space mem { SPACE }
   object cpu "cpu.arm.v7m" {
     clock  = hclk
     space  = mem
@@ -1921,6 +1941,17 @@ fn arm_m_under(
     extra: &str,
     tag: &str,
 ) -> (Machine, Arc<rsemu_cpu_arm::v7m::ArmV7m>) {
+    arm_m_board(mode, "width = 32", part, extra, tag)
+}
+
+/// [`arm_m_under`], on a bus with the properties `space`.
+fn arm_m_board(
+    mode: ThreadingMode,
+    space: &str,
+    part: &str,
+    extra: &str,
+    tag: &str,
+) -> (Machine, Arc<rsemu_cpu_arm::v7m::ArmV7m>) {
     use rsemu_cpu_arm::v7m::ArmV7m;
 
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
@@ -1937,7 +1968,10 @@ fn arm_m_under(
     options.realize.scheduler.mode = mode;
     options.realize.scheduler.workers = 2;
     let registry = catalog::registry().expect("a registry");
-    let source = M_BOARD.replace("PART", part).replace("EXTRA", extra);
+    let source = M_BOARD
+        .replace("SPACE", space)
+        .replace("PART", part)
+        .replace("EXTRA", extra);
     let machine = build(&format!("gdb-watch-m.{tag}"), &source, &registry, &options)
         .unwrap_or_else(|e| panic!("the M-profile fixture does not realize: {e}"));
     let cpu = cores.last().expect("the binding captured the core");
@@ -2576,8 +2610,8 @@ fn a_watchpoint_set_on_an_alias_is_not_hit_by_an_access_to_the_word_behind_it() 
 fn a_part_without_bit_banding_has_ordinary_memory_where_the_alias_would_be() {
     // The same part built without the alias windows, on a board with RAM
     // there: the store is to that RAM and has nothing to do with the word
-    // at 0x20000020. Something mapped over the alias words is how the stub
-    // tells (`rsemu_host::gdb`, "Watchpoints", on bit-banding).
+    // at 0x20000020. The core publishes no windows, which is what the stub
+    // asks (`rsemu_host::gdb`, "Watchpoints", on bit-banding).
     let (mut machine, core) = arm_m(
         "part = \"cortex-m4\"\n    bit-band = false",
         "object high \"ram\" { size = 64K }\n  map mem 0x22000000 size 64K = high",
@@ -2595,6 +2629,175 @@ fn a_part_without_bit_banding_has_ordinary_memory_where_the_alias_would_be() {
     assert_eq!(gdb.ask("Z2,2200042c,4"), "OK");
     assert_eq!(gdb.cont(), "T05thread:1;watch:2200042c;");
     assert_eq!(gdb.pc(0), M_CODE);
+}
+
+/// The bit-band windows the core of a machine publishes, as the stub asks.
+fn bit_bands(machine: &Machine) -> Vec<Option<rsemu_core::bitband::BitBands>> {
+    machine
+        .devices()
+        .iter()
+        .filter(|entry| entry.class().name == "cpu.arm.v7m")
+        .map(|entry| rsemu_core::bitband::BitBands::of(entry.device().as_ref()))
+        .collect()
+}
+
+#[test]
+fn a_part_that_does_not_bit_band_has_its_peripherals_where_the_alias_would_be() {
+    // A Cortex-M7 and an Armv8-M part decode no alias: 0x42000000 is a
+    // bus address like any other, and an SoC has peripherals there. A
+    // watchpoint on the "region" is armed on nothing else, so the store to
+    // the device is not a hit, and is one for a watchpoint on the device.
+    for part in ["cortex-m7", "cortex-m33"] {
+        let (mut machine, core) = arm_m(
+            &format!("part = \"{part}\""),
+            "object periph \"ram\" { size = 64K }\n  map mem 0x40000000 size 64K = periph\n  \
+             object high \"ram\" { size = 64K }\n  map mem 0x42000000 size 64K = high",
+            &format!("no-alias-{part}"),
+        );
+        assert_eq!(bit_bands(&machine), [None], "{part}");
+        let mut gdb = m_session(&mut machine, &M_ALIAS, &[]);
+        core.set_reg(0, 0x4200_042c);
+        core.set_reg(1, 1);
+
+        assert_eq!(gdb.ask("Z4,40000020,4"), "OK");
+        gdb.runs_on(8);
+        assert_eq!(gdb.ask("m40000020,4"), "00000000", "{part}");
+        assert_eq!(gdb.ask("m4200042c,4"), "01000000", "{part}");
+        assert_eq!(gdb.ask("z4,40000020,4"), "OK");
+        assert_eq!(gdb.ask("Z2,4200042c,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;watch:4200042c;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE, "{part}");
+    }
+    // The part that does bit-band says so, and that is the whole
+    // difference.
+    let (machine, _core) = arm_m(r#"part = "cortex-m4""#, "", "alias-m4");
+    let bands = bit_bands(&machine)[0].expect("a Cortex-M4 bit-bands");
+    assert_eq!(
+        bands.target(u64::from(M_ALIAS_WORD)),
+        Some((0x2000_0021, 3))
+    );
+}
+
+#[test]
+fn a_part_without_bit_banding_is_not_hit_through_an_alias_on_a_bus_that_answers_everything() {
+    // Nothing is mapped where the alias would be, and the bus answers an
+    // unmapped access instead of faulting it: the store and the load both
+    // complete, at an address that is nobody's. Judged by what the board
+    // maps, that looked like a bit-banding part; the core is asked, and
+    // says it has no alias.
+    for part in [
+        "part = \"cortex-m4\"\n    bit-band = false",
+        "part = \"cortex-m7\"",
+        "part = \"cortex-m0\"",
+        "part = \"cortex-m33\"",
+    ] {
+        let (mut machine, core) = arm_m_board(
+            ThreadingMode::Deterministic,
+            "width = 32, unassigned = read-as-zeros",
+            part,
+            "",
+            "answers-everything",
+        );
+        assert_eq!(bit_bands(&machine), [None], "{part}");
+        let mut gdb = m_session(&mut machine, &M_ALIAS, &[]);
+        core.set_reg(0, M_ALIAS_WORD);
+        core.set_reg(1, 1);
+
+        for kind in ["2", "3", "4"] {
+            assert_eq!(gdb.ask(&format!("Z{kind},20000020,4")), "OK");
+        }
+        gdb.runs_on(8);
+        assert_eq!(gdb.ask("m20000020,4"), "00000000", "{part}");
+        for kind in ["2", "3", "4"] {
+            assert_eq!(gdb.ask(&format!("z{kind},20000020,4")), "OK");
+        }
+        // The accesses are made, and are there for a watchpoint on the
+        // address the program used.
+        assert_eq!(gdb.ask("Z4,2200042c,4"), "OK");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:2200042c;", "{part}");
+        assert_eq!(gdb.ask("s"), "T05thread:1;", "{part}: not a fault");
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:2200042c;", "{part}");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "{part}: on the load");
+    }
+}
+
+#[test]
+fn an_instruction_that_hits_two_watchpoints_is_a_stop_for_each() {
+    let (mut machine, core) = arm_m(r#"part = "cortex-m4""#, "", "two-watchpoints");
+    // The push and the pop of `a_cortex_m_watchpoint_is_hit_by_one_word_…`:
+    //
+    //   1000  b406  push  {r1, r2}        ; r1 to 0x200000f8, r2 to 0x200000fc
+    //   1002  bc06  pop   {r1, r2}
+    //   1004  e7fc  b     0x1000
+    let mut gdb = m_session(&mut machine, &[0xb406, 0xbc06, 0xe7fc], &[]);
+    core.set_reg(1, 0x1111_1111);
+    core.set_reg(2, 0x2222_2222);
+
+    // A watchpoint on each word. The core is stopped before the first
+    // store; let through, it makes both, and the second is the other
+    // watchpoint's: a stop of its own, past the instruction, where a stop
+    // that could not be made before the access always is.
+    assert_eq!(gdb.ask("Z2,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
+    for round in 0..3 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;", "round {round}");
+        assert_eq!(gdb.pc(0), M_CODE, "on the push");
+        let cycles = core.cycles();
+        if round == 1 {
+            // A step is the same instruction and says the same.
+            assert_eq!(gdb.ask("s"), "T05thread:1;watch:200000fc;");
+        } else {
+            assert_eq!(gdb.cont(), "T05thread:1;watch:200000fc;", "round {round}");
+        }
+        assert_eq!(gdb.pc(0), M_CODE + 2, "past the push, and no further");
+        assert!(core.cycles() - cycles <= 4, "one instruction");
+        assert_eq!(gdb.ask("m200000f8,8"), "1111111122222222");
+        assert_eq!(gdb.ask("?"), "T05thread:1;watch:200000fc;");
+    }
+    // A client that takes its watchpoints out to step, as GDB does, hears
+    // nothing from the step and compares the bytes for itself.
+    assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;");
+    assert_eq!(gdb.ask("z2,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
+    assert_eq!(gdb.ask("s"), "T05thread:1;");
+    assert_eq!(gdb.pc(0), M_CODE + 2);
+    assert_eq!(gdb.ask("Z2,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
+    assert_eq!(gdb.cont(), "T05thread:1;watch:200000f8;");
+    assert_eq!(gdb.pc(0), M_CODE);
+    assert_eq!(gdb.ask("z2,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
+
+    // Two watchpoints over the *same* access are one stop, named for the
+    // one set first: the access the client was told of is not told again
+    // under another name.
+    assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
+    assert_eq!(gdb.ask("Z4,200000fc,2"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000fc;");
+        assert_eq!(gdb.pc(0), M_CODE, "on the push");
+        // The pop's load is the access watchpoint's alone.
+        assert_eq!(gdb.cont(), "T05thread:1;awatch:200000fc;");
+        assert_eq!(gdb.pc(0), M_CODE + 2, "on the pop");
+    }
+    assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
+    assert_eq!(gdb.ask("z4,200000fc,2"), "OK");
+
+    // The load and the store of one loop, each watched, are an instruction
+    // each and stop before each as they always did. The core stands on
+    // the pop.
+    assert_eq!(gdb.ask("Z3,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("Z2,200000fc,4"), "OK");
+    for _ in 0..2 {
+        assert_eq!(gdb.cont(), "T05thread:1;rwatch:200000f8;");
+        assert_eq!(gdb.pc(0), M_CODE + 2);
+        assert_eq!(gdb.cont(), "T05thread:1;watch:200000fc;");
+        assert_eq!(gdb.pc(0), M_CODE);
+    }
+    assert_eq!(gdb.ask("z3,200000f8,4"), "OK");
+    assert_eq!(gdb.ask("z2,200000fc,4"), "OK");
+    gdb.runs_on(8);
+    assert!(gdb.target.machine_mut().take_access_stops().is_empty());
 }
 
 // ---------------------------------------------------------------------------

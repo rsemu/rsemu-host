@@ -118,16 +118,16 @@
 //!   that holds the bit**. A store through the alias is a write and not a
 //!   read. The other way about is not done: a watchpoint set on an alias
 //!   address is hit by an access to that alias only, not by one to the word
-//!   behind it. Whether the part has the windows is the core's to say, and
-//!   it does not say it anywhere this crate can hear (see "What is not
-//!   here"), so the bus is asked: a watched byte's alias words count as
-//!   aliases when the board maps nothing over them, which is right for a
-//!   part that bit-bands (the core decodes the alias before the bus) and
-//!   for one that does not on a board with memory or peripherals there (an
-//!   Armv8-M SoC with peripherals at `0x42000000`). It is wrong in one
-//!   corner — a part *without* the windows, nothing mapped there, and a bus
-//!   that answers an unmapped access instead of faulting it: such an access
-//!   is reported as one to the byte the alias would have named.
+//!   behind it. Whether the part has the windows, and where they are, is
+//!   the core's to say and the core is asked: it publishes the windows it
+//!   decodes ([`rsemu_core::bitband`], `rsemu-cpu-arm` 0.4.22 on), and the
+//!   stub arms and reports through exactly those. A core that publishes
+//!   none — a Cortex-M7, every ARMv6-M and Armv8-M part, a Cortex-M4 built
+//!   with `bit-band = false`, and every core that is not M-profile — has
+//!   no alias: `0x42000000` there is a bus address like any other, where
+//!   an SoC may have peripherals, and an access to it is nothing to a
+//!   watchpoint on `0x40000000`, whatever the board maps or its bus
+//!   answers.
 //! * **An exception frame is an access, on the M profile.** The words an
 //!   exception entry pushes and its return pops are the processor's own
 //!   stores and loads and hit a watchpoint on the stack like any other. An
@@ -186,12 +186,26 @@
 //!   What stopping short costs, on the cores that do it:
 //!
 //!   * An instruction that makes several accesses stops at the **first**
-//!     that is watched and is then let through whole, so a second
-//!     watchpoint the same instruction would have hit is not reported —
-//!     the load and the store of a copy, each under a watchpoint of its
-//!     own. Hardware does the same. (A client comparing the bytes of a
-//!     `watch` across its step still sees them change.) On x86 each is a
-//!     stop.
+//!     that is watched and is then let through whole. If it goes on to
+//!     hit a **second watchpoint** — the two words of a pair store or a
+//!     `push`, each under a watchpoint of its own — that is a second
+//!     stop, reported when the instruction has been let through and
+//!     therefore *after* it: the program counter is past the instruction
+//!     and the access is made, as on x86, where each is a stop too. This
+//!     is more than hardware says (one debug exception an instruction,
+//!     with one address), and deliberately. On hardware the debugger
+//!     steps the instruction with its watchpoints out and looks at the
+//!     watched bytes itself; a client that does that here has nothing
+//!     armed during the step and hears nothing more. One that leaves its
+//!     watchpoints in and resumes has the stub do the stepping, and then
+//!     only the stub can see the second access — an `rwatch` hit leaves
+//!     nothing behind to find later. A stop reply carries one data
+//!     address ("Stop Reply Packets"), so it is a reply of its own. The
+//!     reply does not say which side of the access it is on: a stop that
+//!     answers the resume from a watchpoint stop on the same thread, for
+//!     a different watchpoint, with the program counter one instruction
+//!     on, is this one. The watchpoint the instruction was stopped for is
+//!     not reported a second time.
 //!   * Accesses the instruction made *before* the one it was stopped at
 //!     have happened: the first word of an `stp` or a `push` whose second
 //!     is watched is in memory at the stop, and is stored again when the
@@ -216,7 +230,8 @@
 //!   carries one thread and one reason, and with every thread stopped
 //!   together a resume is answered by one reply ("Stop Reply Packets";
 //!   `vCont`). When two CPUs make watched accesses in one tick, or one
-//!   instruction touches two watchpoints, or a breakpoint is reached in the
+//!   instruction touches two watchpoints on a core that stops after the
+//!   access, or a breakpoint is reached in the
 //!   tick of a watchpoint, the first is reported and the rest are kept: the
 //!   next `c`, `s` or `vCont` is answered with the next of them and the
 //!   machine does not run. The order is fixed — watched accesses by thread
@@ -295,14 +310,6 @@
 //!   ([`Device::access_refuse_kinds`](rsemu_core::device::Device::access_refuse_kinds)):
 //!   the Arm cores stop before, x86 after, and the stub does not turn one
 //!   into the other — see "Watchpoints".
-//! * **The core's own word on bit-banding.** An M-profile core says whether
-//!   it decodes the alias windows from `rsemu-cpu-arm` 0.4.20, as a
-//!   [`Device::export`](rsemu_core::device::Device::export) whose number
-//!   and whose answer's type belong to that crate. This crate depends on no
-//!   CPU family — what it knows of a core comes through `rsemu-core` — so
-//!   it cannot name either, and the bus heuristic of "Watchpoints" stands,
-//!   wrong corner included. An export number and a plain-data answer owned
-//!   by `rsemu-core` is what would let the stub ask.
 //! * **A register view on `Device`.** There is no route from a `dyn Device` to a
 //!   concrete CPU, so registers are read and written through the device's
 //!   snapshot chunk with a per-class byte map. See [`rsemu_core::debug`].
