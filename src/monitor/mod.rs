@@ -1355,11 +1355,11 @@ Changes to external files and output already sent cannot be undone.
         }
         "hash" | "status" => {
             "\
-The state hash is FNV-1a over a full snapshot, which is the regression method
-ROADMAP.md \u{a7}0 describes: run deterministically for N virtual units and compare
-this number. It is refused outright under parallel or accel threading, because
-neither is reproducible and a number there would invite somebody to paste it
-into a test.
+The state hash is FNV-1a over the guest state. It excludes host input
+queues. Two deterministic runs can have the same guest state while a
+replay has already queued more input for the upcoming round. Compare
+the saved files to include those queues. Parallel and accel threading
+do not support reproducible state hashes.
 "
         }
         "write" | "writep" => {
