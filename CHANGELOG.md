@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.11](https://github.com/rsemu/rsemu-host/compare/v0.2.10...v0.2.11) - 2026-12-30
+
+### Added
+
+- *(host)* stream snapshot replacements and resume to absolute monitor times
 ## [0.2.10](https://github.com/rsemu/rsemu-host/compare/v0.2.9...v0.2.10) - 2026-12-30
 
 ### Added
