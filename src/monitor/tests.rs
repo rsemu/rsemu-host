@@ -691,13 +691,18 @@ fn the_scheduler_reports_its_mode_its_quantum_and_its_queue() {
 #[test]
 fn a_snapshot_round_trips_through_a_file() {
     let (mut machine, hosts) = apple1();
-    let path = std::env::temp_dir().join(format!("rsemu-monitor-{}.state", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "rsemu-monitor-{} test  snapshot.state",
+        std::process::id()
+    ));
     let name = path.display().to_string();
 
     script(&mut machine, &hosts, &["run 200ms"]);
     let saved = machine.state_hash().expect("deterministic");
     let out = script(&mut machine, &hosts, &[&format!("save {name}")]);
     assert!(out.contains("wrote"), "`save` said:\n{out}");
+
+    assert!(path.is_file(), "save must use the whole path");
 
     script(&mut machine, &hosts, &["run 200ms"]);
     assert_ne!(

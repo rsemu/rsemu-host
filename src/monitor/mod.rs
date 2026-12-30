@@ -248,6 +248,9 @@ impl Monitor {
         let mut words = line.split_whitespace();
         let command = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
+        // A file path is the only argument of save and load. Preserve
+        // interior whitespace, including repeated spaces in a name.
+        let path = || args.first().map(|_| line[command.len()..].trim_start());
 
         match command {
             "help" | "?" => Response::stay(help(args.first().copied())),
@@ -306,11 +309,11 @@ impl Monitor {
 
             "pointer" => Response::stay(pointer(env, &args)),
             "key" => Response::stay(key(env, &args)),
-            "save" => Response::stay(save(target.machine(), args.first().copied())),
+            "save" => Response::stay(save(target.machine(), path())),
             "load" => Response::stay(load(
                 target.machine_mut(),
                 env.timeline.as_deref_mut(),
-                args.first().copied(),
+                path(),
             )),
             "timeline" => Response::stay(timeline(env)),
             "rewind" => Response::stay(rewind(target, env, args.first().copied())),
@@ -1293,7 +1296,7 @@ state
   hash                  the machine state hash (ROADMAP.md \u{a7}0)
   pointer <x> <y> [btn] post a pointer event (bit 0 of btn: left / finger)
   key <keysym> <down|up> post a key event (an X11 keysym, e.g. 0xffc3 for F6)
-  save <file>           write a snapshot
+  save <file>           write a snapshot (paths may contain spaces)
   load <file>           restore a snapshot and restart rewind history
   timeline              the rewind history: cadence, keyframes, bytes held
   rewind <span>         go back <span>: restore the nearest keyframe and replay
@@ -1335,8 +1338,10 @@ Use `timeline` to see the available keyframes. The guest may repeat output.
 Writable disk images stay unchanged by rewind. Requires deterministic threading.
 "
         }
-        "load" => {
+        "save" | "load" => {
             "\
+save <file> writes a snapshot. Both commands take the rest of the line as
+the file name. Enter paths containing spaces without quotes.
 load <file> restores a snapshot. If this session keeps rewind history, the
 loaded state becomes its first keyframe and replaces all previous keyframes.
 "
