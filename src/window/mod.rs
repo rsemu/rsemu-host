@@ -207,10 +207,27 @@ impl WindowSession {
     pub fn run(
         &mut self,
         machine: &mut Machine,
+        keep_going: impl FnMut(&mut Machine) -> bool,
+    ) -> rsemu_core::Result<()> {
+        self.run_until(machine, GlobalTime::MAX, keep_going)
+    }
+
+    /// Run up to an absolute virtual-time deadline. The last slice is
+    /// shortened to meet it. An already reached deadline runs no slice.
+    /// The callback still sees the final slice, so a caller can drain
+    /// output before returning.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub fn run_until(
+        &mut self,
+        machine: &mut Machine,
+        until: GlobalTime,
         mut keep_going: impl FnMut(&mut Machine) -> bool,
     ) -> rsemu_core::Result<()> {
         self.install(machine);
-        while self.window.is_open() {
+        while machine.now() < until && self.window.is_open() {
             self.present();
             for event in self.collect() {
                 match machine.recorder() {
@@ -222,7 +239,7 @@ impl WindowSession {
                     None => self.feed.deliver(event),
                 }
             }
-            let deadline = machine.now().saturating_add(SLICE);
+            let deadline = machine.now().saturating_add(SLICE).min(until);
             machine.run_until(deadline)?;
             let pace = machine.scheduler_mut().pace()?;
             if let Pace::Wait { nanos } = pace {

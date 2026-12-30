@@ -189,3 +189,44 @@ fn installing_the_clock_makes_pacing_answerable() {
     session.install(&mut machine);
     assert!(machine.scheduler_mut().pace().is_ok());
 }
+
+#[test]
+fn a_deadline_can_end_the_session_partway_through_a_slice() {
+    let server = VncServer::bind(":0").unwrap();
+    let mut session = VncSession::new(server, Box::new(Blank));
+    let mut machine = a_machine();
+    let mut stops = Vec::new();
+    let end = SLICE.saturating_add(GlobalTime::from_nanos(1_000_000));
+    session
+        .run_until(&mut machine, end, |m| {
+            stops.push(m.now());
+            true
+        })
+        .unwrap();
+    assert_eq!(stops, [SLICE, end]);
+    session
+        .run_until(&mut machine, end, |_| panic!("deadline reached"))
+        .unwrap();
+    assert_eq!(machine.now(), end);
+}
+
+#[test]
+fn the_last_slice_is_drained_even_when_the_callback_stops_the_run() {
+    use rsemu_core::host::audio::SampleFormat;
+    for by_callback in [false, true] {
+        let server = VncServer::bind(":0").unwrap();
+        let stream = AudioStream::new(Box::new(Ticker::default()), 48_000, SampleFormat::S16);
+        let mut session = VncSession::new(server, Box::new(Blank)).with_audio(stream);
+        let mut machine = a_machine();
+        if by_callback {
+            session.run(&mut machine, |_| false).unwrap();
+            assert_eq!(machine.now(), SLICE);
+        } else {
+            let until = GlobalTime::from_nanos(1_000_000);
+            session.run_until(&mut machine, until, |_| true).unwrap();
+            assert_eq!(machine.now(), until);
+        }
+        // One poll before running, one pull after the final machine slice.
+        assert_eq!(session.audio().unwrap().buffer().frames(), 2);
+    }
+}

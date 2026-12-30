@@ -344,20 +344,43 @@ impl VncSession {
     pub fn run(
         &mut self,
         machine: &mut Machine,
+        keep_going: impl FnMut(&mut Machine) -> bool,
+    ) -> io::Result<()> {
+        self.run_until(machine, GlobalTime::MAX, keep_going)
+    }
+
+    /// Run up to an absolute virtual-time deadline. The last slice is
+    /// shortened to meet it. An already reached deadline runs no slice.
+    /// The callback still sees the final slice, so a caller can drain
+    /// output before returning.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub fn run_until(
+        &mut self,
+        machine: &mut Machine,
+        until: GlobalTime,
         mut keep_going: impl FnMut(&mut Machine) -> bool,
     ) -> io::Result<()> {
         self.install(machine);
-        loop {
+        while machine.now() < until {
             self.poll(machine)?;
-            let deadline = self.deadline(machine);
+            let deadline = self.deadline(machine).min(until);
             machine
                 .run_until(deadline)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             self.wait(machine)?;
             if !keep_going(machine) {
-                return Ok(());
+                break;
             }
         }
+        // Poll drains the preceding slice. There is no next poll to
+        // collect the samples produced by the last one.
+        if let Some(audio) = self.audio.as_mut() {
+            audio.pull();
+        }
+        Ok(())
     }
 
     /// Hold virtual time to the wall, as the rate controller says.
