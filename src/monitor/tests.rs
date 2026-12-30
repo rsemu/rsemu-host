@@ -745,6 +745,42 @@ fn rewind_without_a_timeline_says_which_sessions_have_one() {
 
 #[cfg(feature = "machine-apple1")]
 #[test]
+fn loading_a_snapshot_starts_a_new_rewind_history_only_on_success() {
+    use rsemu_core::machine::Timeline;
+    use rsemu_core::record::Recorder;
+    let (mut machine, hosts) = apple1();
+    let recorder = std::sync::Arc::new(Recorder::recording());
+    machine.set_recorder(recorder.clone()).unwrap();
+    let mut history = Timeline::with_default_cadence(recorder);
+    let saved = GlobalTime::from_nanos(1_250_000_000);
+    history.run_until(&mut machine, saved).unwrap();
+    let path = std::env::temp_dir().join(format!("rsemu-history-{}.state", std::process::id()));
+    let name = path.display().to_string();
+    let mut monitor = Monitor::new();
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
+    let mut env = Env {
+        hosts: Some(&hosts),
+        timeline: Some(&mut history),
+        deadline: None,
+        input: None,
+        interrupted: None,
+    };
+    let mut command = |cmd: &str| monitor.execute(&mut target, &mut env, cmd).text;
+    let before = command("timeline");
+    std::fs::write(&path, b"bad snapshot").unwrap();
+    assert!(command(&format!("load {name}")).contains("cannot load"));
+    assert_eq!(command("timeline"), before);
+    assert!(command(&format!("save {name}")).contains("wrote"));
+    assert!(command("rewind 1s").contains("rewound to"));
+    assert!(command(&format!("load {name}")).contains("loaded"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(command("rewind 1s").contains("cannot rewind"));
+    assert_eq!(target.machine().now(), saved);
+    assert_eq!(history.instants(), [saved]);
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
 fn rewind_puts_the_machine_back_where_it_was() {
     use rsemu_core::machine::Timeline;
     use rsemu_core::record::Recorder;

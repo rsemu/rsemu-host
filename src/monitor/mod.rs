@@ -307,7 +307,11 @@ impl Monitor {
             "pointer" => Response::stay(pointer(env, &args)),
             "key" => Response::stay(key(env, &args)),
             "save" => Response::stay(save(target.machine(), args.first().copied())),
-            "load" => Response::stay(load(target.machine_mut(), args.first().copied())),
+            "load" => Response::stay(load(
+                target.machine_mut(),
+                env.timeline.as_deref_mut(),
+                args.first().copied(),
+            )),
             "timeline" => Response::stay(timeline(env)),
             "rewind" => Response::stay(rewind(target, env, args.first().copied())),
 
@@ -1029,7 +1033,7 @@ fn save(machine: &Machine, path: Option<&str>) -> String {
 }
 
 /// `load <file>` — restore one.
-fn load(machine: &mut Machine, path: Option<&str>) -> String {
+fn load(machine: &mut Machine, timeline: Option<&mut Timeline>, path: Option<&str>) -> String {
     let Some(path) = path else {
         return String::from("a snapshot file to load is needed\n");
     };
@@ -1037,14 +1041,18 @@ fn load(machine: &mut Machine, path: Option<&str>) -> String {
         Ok(bytes) => bytes,
         Err(e) => return format!("cannot read {path}: {e}\n"),
     };
-    match machine.load(&bytes) {
+    let len = bytes.len();
+    let result = match timeline {
+        Some(history) => history.load_snapshot(machine, bytes),
+        None => machine.load(&bytes),
+    };
+    match result {
         // A snapshot of a differently shaped machine fails with a diff rather
         // than a crash (§4.5), and the diff is the whole value of the message —
         // so it is passed through verbatim.
         Err(e) => format!("cannot load {path}: {e}\n"),
         Ok(()) => format!(
-            "loaded {} bytes; the machine is at {} ns\n",
-            bytes.len(),
+            "loaded {len} bytes; the machine is at {} ns\n",
             machine.now().as_nanos_nearest()
         ),
     }
@@ -1089,10 +1097,7 @@ fn rewind(target: &mut MachineTarget<'_>, env: &mut Env<'_>, span: Option<&str>)
     let now = target.machine().now();
     let at = now.saturating_sub(span);
     match timeline.rewind_to(target.machine_mut(), at) {
-        // The landing instant and the instant asked for are both printed even
-        // when they match: a rewind lands on the *nearest keyframe at or
-        // before* what was asked, and somebody reading one number would have no
-        // way to tell whether it had.
+        // A scheduler round can stop short of the requested time.
         Ok(landed) => format!(
             "rewound to {} ns (asked for {} ns)\n",
             landed.as_nanos_nearest(),
@@ -1289,7 +1294,7 @@ state
   pointer <x> <y> [btn] post a pointer event (bit 0 of btn: left / finger)
   key <keysym> <down|up> post a key event (an X11 keysym, e.g. 0xffc3 for F6)
   save <file>           write a snapshot
-  load <file>           restore one
+  load <file>           restore a snapshot and restart rewind history
   timeline              the rewind history: cadence, keyframes, bytes held
   rewind <span>         go back <span>: restore the nearest keyframe and replay
 
@@ -1324,12 +1329,16 @@ headless run of the same span, and `status` says so once you have used it.
         }
         "rewind" => {
             "\
-rewind <span> goes back <span> of virtual time. It is not a separate mechanism:
-the session restores the newest keyframe at or before the instant asked for and
-replays the recorded input forward, so it lands on the nearest keyframe rather
-than exactly where you asked. `timeline` shows where those are. Output the guest
-already emitted has left and will be emitted again; a writable disk image is
-outside the snapshot and does not move. Needs deterministic threading.
+rewind <span> restores the latest keyframe at or before the requested time and
+replays recorded input up to that time. The monitor reports the time reached.
+Use `timeline` to see the available keyframes. The guest may repeat output.
+Writable disk images stay unchanged by rewind. Requires deterministic threading.
+"
+        }
+        "load" => {
+            "\
+load <file> restores a snapshot. If this session keeps rewind history, the
+loaded state becomes its first keyframe and replaces all previous keyframes.
 "
         }
         "hash" | "status" => {
