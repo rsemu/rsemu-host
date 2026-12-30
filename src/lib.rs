@@ -50,6 +50,10 @@ pub mod media;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod nvram;
 
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod snapshot;
+
 pub mod display {
     //! Display output: the seam (`rsemu_core::host::display`), re-exported, plus
     //! the PNG writer.

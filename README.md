@@ -39,6 +39,32 @@ The default feature is `std`. Enable the frontends you use, such as
 `gdb`, `monitor`, `vnc` or `window`. The `trace` feature also works
 with default features disabled.
 
+## Saving and resuming
+
+With `std`, `rsemu_host::snapshot::save(&machine, path)` writes the native
+snapshot format and returns the file size. The writer streams the buffered
+chunks to a temporary file beside the destination, then renames it into
+place. Allow write access to the directory and space for both files.
+Existing symlinks to regular files are followed. Other hard links keep the
+previous contents. A successful rename does not guarantee durability after
+power loss.
+
+In the monitor, paths can contain spaces. Enter them without quotes.
+
+```text
+run 1ms
+save first frame.snap
+until 20ms
+load first frame.snap
+until 20ms
+```
+
+`until` takes an absolute virtual time. A successful `load` starts a new
+rewind history. A rejected device payload triggers an attempt to restore
+the previous machine state from a temporary in-memory backup. This costs
+roughly one extra snapshot during loading. Backups cannot undo external
+disk writes or output already sent to the host.
+
 ## Developing
 
 Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands

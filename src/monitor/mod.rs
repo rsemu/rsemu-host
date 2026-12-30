@@ -260,10 +260,16 @@ impl Monitor {
             },
             "status" => Response::stay(self.status(target)),
 
-            "run" => match span_of(args.first().copied()) {
+            "run" | "until" => match span_of(args.first().copied()) {
                 Ok(span) => Response {
                     text: String::new(),
-                    flow: Flow::Advance(Some(span)),
+                    // Subtract in raw clock units. Converting the current
+                    // time back to nanoseconds would lose the fraction.
+                    flow: Flow::Advance(Some(if command == "until" {
+                        span.saturating_sub(target.machine().now())
+                    } else {
+                        span
+                    })),
                 },
                 Err(e) => Response::stay(e),
             },
@@ -1025,13 +1031,9 @@ fn save(machine: &Machine, path: Option<&str>) -> String {
     let Some(path) = path else {
         return String::from("a file to write the snapshot to is needed\n");
     };
-    let bytes = match machine.save() {
-        Ok(bytes) => bytes,
-        Err(e) => return format!("cannot take a snapshot: {e}\n"),
-    };
-    match std::fs::write(path, &bytes) {
-        Ok(()) => format!("wrote {} bytes to {path}\n", bytes.len()),
-        Err(e) => format!("cannot write {path}: {e}\n"),
+    match crate::snapshot::save(machine, path) {
+        Ok(len) => format!("wrote {len} bytes to {path}\n"),
+        Err(e) => format!("{e}\n"),
     }
 }
 
@@ -1047,7 +1049,7 @@ fn load(machine: &mut Machine, timeline: Option<&mut Timeline>, path: Option<&st
     let len = bytes.len();
     let result = match timeline {
         Some(history) => history.load_snapshot(machine, bytes),
-        None => machine.load(&bytes),
+        None => machine.load_with_rollback(&bytes),
     };
     match result {
         // A snapshot of a differently shaped machine fails with a diff rather
@@ -1264,7 +1266,8 @@ session
 
 execution
   run <span>            advance virtual time by <span>, then stop
-  cont [span]           the same; with no span, until interrupted or --for's deadline
+  until <time>          advance to an absolute virtual time, e.g. until 2s
+  cont [span]           the same as run, or run to the session deadline or interrupt
   step [n]              one instruction (or n) on the selected processor
   cpu [n]               show, or select, the processor the per-CPU commands use
   cpus                  every processor: path, class and where it is
@@ -1314,12 +1317,13 @@ fn help(topic: Option<&str>) -> String {
         return String::from(HELP);
     };
     let text = match topic {
-        "run" | "cont" => {
+        "run" | "until" | "cont" => {
             "\
-run <span> advances virtual time by exactly <span> and stops; cont does the same
-with no bound. Both go through Machine::run_until in ten-millisecond slices —
-the same call rsemu run --headless makes — and run_until is additive, so
-`run 500ms` twice and `run 1s` once reach the same state.
+run <span> and cont <span> advance by a duration. A bare cont runs to the
+session deadline or until interrupted. Use until <time> to reach an absolute
+time after loading a snapshot. A time already reached advances by zero.
+Each duration rounds down to the internal clock resolution. To match a
+single 2ms run exactly, use `run 1ms` followed by `until 2ms`.
 "
         }
         "step" => {
@@ -1340,10 +1344,13 @@ Writable disk images stay unchanged by rewind. Requires deterministic threading.
         }
         "save" | "load" => {
             "\
-save <file> writes a snapshot. Both commands take the rest of the line as
-the file name. Enter paths containing spaces without quotes.
+save <file> replaces the destination after writing a temporary file in the
+same directory. Both commands take the rest of the line as the file name.
+Enter paths containing spaces without quotes.
 load <file> restores a snapshot. If this session keeps rewind history, the
 loaded state becomes its first keyframe and replaces all previous keyframes.
+If a device rejects its data, load tries to restore the previous state.
+Changes to external files and output already sent cannot be undone.
 "
         }
         "hash" | "status" => {

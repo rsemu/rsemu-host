@@ -378,6 +378,20 @@ fn run_advances_exactly_the_span_it_was_given() {
 
 #[cfg(feature = "machine-apple1")]
 #[test]
+fn until_uses_an_absolute_deadline_without_rounding_the_start() {
+    let (mut machine, hosts) = apple1();
+    script(&mut machine, &hosts, &["run 1ms", "until 2ms"]);
+    assert_eq!(machine.now(), GlobalTime::from_nanos(2_000_000));
+    let hash = machine.state_hash().unwrap();
+    script(&mut machine, &hosts, &["until 2ms", "until 1ms"]);
+    assert_eq!(machine.state_hash().unwrap(), hash);
+    let (mut whole, hosts) = apple1();
+    script(&mut whole, &hosts, &["run 2ms"]);
+    assert_eq!(whole.state_hash().unwrap(), hash);
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
 fn a_span_taken_in_pieces_reaches_the_same_state_as_one_taken_whole() {
     // The property the whole design rests on: `Machine::run_until` is additive
     // (ROADMAP.md §11.6), so slicing an advance into ten-millisecond pieces —
@@ -703,6 +717,7 @@ fn a_snapshot_round_trips_through_a_file() {
     assert!(out.contains("wrote"), "`save` said:\n{out}");
 
     assert!(path.is_file(), "save must use the whole path");
+    assert_eq!(std::fs::read(&path).unwrap(), machine.save().unwrap());
 
     script(&mut machine, &hosts, &["run 200ms"]);
     assert_ne!(

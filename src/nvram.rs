@@ -268,13 +268,8 @@ impl Keeper {
 /// Write `bytes` to `path` by way of a temporary file beside it, so that a
 /// write cut short leaves the old save rather than half of a new one.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let tmp = path.with_file_name(name);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    use std::io::Write;
+    crate::snapshot::replace(path, |mut file| file.write_all(bytes))
 }
 
 #[cfg(test)]
@@ -343,7 +338,29 @@ mod tests {
         replace(&path, b"one").unwrap();
         replace(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        assert!(!dir.join("a.sav.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_replacement_preserves_the_old_save_and_other_temporary_files() {
+        use std::io::Write;
+        let dir = scratch("partial");
+        let path = dir.join("a.sav");
+        let other = dir.join("a.sav.tmp.0");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&other, b"busy").unwrap();
+        let error = crate::snapshot::replace(&path, |mut file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("short write"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "short write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        replace(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(other).unwrap(), b"busy");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
