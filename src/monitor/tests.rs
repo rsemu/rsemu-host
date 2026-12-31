@@ -1143,3 +1143,15 @@ fn saving_input_mid_session_preserves_the_running_recorder() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn raw_time_round_trips_even_between_nanoseconds() {
+    let (mut machine, hosts) = apple1();
+    let first = script(&mut machine, &hosts, &["run 1ps", "time raw"]);
+    assert_eq!(machine.now().raw(), 18_446_744, "{first}");
+    assert!(first.contains("@18446744"), "{first}");
+    let second = script(&mut machine, &hosts, &["until @18446745", "time raw"]);
+    assert_eq!(machine.now().raw(), 18_446_745, "{second}");
+    assert!(second.contains("@18446745"), "{second}");
+}

@@ -34,6 +34,8 @@ pub mod window;
 // what the counters cost, not whether the question can be asked.
 pub mod trace;
 
+pub mod time;
+
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod listen;

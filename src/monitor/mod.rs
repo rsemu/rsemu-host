@@ -61,7 +61,6 @@ use ::core::fmt::Write as _;
 use rsemu_core::clock::GlobalTime;
 use rsemu_core::hosts::HostObjects;
 use rsemu_core::machine::{Machine, Timeline};
-use rsemu_core::props::parse_duration;
 use rsemu_core::sched::EventTarget;
 use rsemu_core::trace::Channel;
 
@@ -1167,7 +1166,7 @@ fn trace(machine: &Machine, env: &Env<'_>, args: &[&str]) -> String {
 
 /// A span, as every command that takes one writes it.
 ///
-/// The unit is mandatory, exactly as it is for `--for`: a bare number would
+/// Durations need a unit. An exact tick count starts with @. A bare number would
 /// mean whichever unit this module happened to pick, which is how a one-second
 /// step becomes a one-millisecond one.
 fn span_of(text: Option<&str>) -> Result<GlobalTime, String> {
@@ -1176,10 +1175,7 @@ fn span_of(text: Option<&str>) -> Result<GlobalTime, String> {
             "a span is needed, with its unit: `1s`, `500ms`, `20us`\n",
         ));
     };
-    match parse_duration(text) {
-        Ok(span) => Ok(GlobalTime::from_nanos(span.as_nanos())),
-        Err(e) => Err(format!("{e}\n")),
-    }
+    crate::time::parse(text).map_err(|e| format!("{e}\n"))
 }
 
 /// An address: hex, with or without `0x`, the same spelling the gdbstub's own
@@ -1311,7 +1307,7 @@ memory
   translate <addr>      where the selected processor's MMU maps an address
 
 state
-  time                  the current virtual instant
+  time [raw]            virtual time in ns or an exact @count
   hash                  the machine state hash (ROADMAP.md \u{a7}0)
   pointer <x> <y> [btn] post a pointer event (bit 0 of btn: left / finger)
   key <keysym> <down|up> post a key event (an X11 keysym, e.g. 0xffc3 for F6)
@@ -1339,6 +1335,7 @@ fn help(topic: Option<&str>) -> String {
 run <span> and cont <span> advance by a duration. A bare cont runs to the
 session deadline or until interrupted. Use until <time> to reach an absolute
 time after loading a snapshot. A time already reached advances by zero.
+Times take units down to ps or an exact @count copied from `time raw`.
 Each duration rounds down to the internal clock resolution. To match a
 single 2ms run exactly, use `run 1ms` followed by `until 2ms`.
 "

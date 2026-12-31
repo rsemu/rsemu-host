@@ -2288,7 +2288,7 @@ rsemu monitor commands (addresses are hex, lengths decimal):
   x <addr> [len]     read guest memory at a VIRTUAL address, through this CPU
   xp <addr> [len]    read guest memory at a PHYSICAL address, no translation
   translate <addr>   where this CPU's MMU maps a virtual address
-  time               the machine's current virtual instant
+  time [raw]         virtual time in ns or an exact @count
   hash               the machine state hash (ROADMAP.md \u{a7}0)
 Every read here sets MemAttrs::debug, so nothing it looks at changes.
 ";
@@ -3152,7 +3152,11 @@ impl DebugTarget for MachineTarget<'_> {
             "x" => Some(self.monitor_dump(cpu, words.next(), words.next(), false)),
             "xp" => Some(self.monitor_dump(cpu, words.next(), words.next(), true)),
             "translate" => Some(self.monitor_translate(cpu, words.next())),
-            "time" => Some(format!("{} ns\n", self.machine.now().as_nanos_nearest())),
+            "time" => Some(match (words.next(), words.next()) {
+                (None, _) => format!("{} ns\n", self.machine.now().as_nanos_nearest()),
+                (Some("raw"), None) => format!("@{}\n", self.machine.now().raw()),
+                _ => String::from("usage: time [raw]\n"),
+            }),
             "hash" => Some(match self.machine.state_hash() {
                 Ok(hash) => format!("{hash:#018x}\n"),
                 Err(e) => format!("cannot hash state: {e}\n"),

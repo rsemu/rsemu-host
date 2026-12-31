@@ -59,7 +59,12 @@ load first frame.snap
 until 20ms
 ```
 
-`until` takes an absolute virtual time. A successful `load` starts a new
+`until` takes an absolute virtual time. `time raw` prints an exact clock
+value such as `@18446744073709551`. Paste that value into `until` to avoid
+rounding a checkpoint time to whole nanoseconds. Durations accept units
+down to picoseconds. The same parser is available as `rsemu_host::time::parse`.
+
+A successful `load` starts a new
 rewind history. A rejected device payload triggers an attempt to restore
 the previous machine state from a temporary in-memory backup. This costs
 roughly one extra snapshot during loading. Backups cannot undo external
