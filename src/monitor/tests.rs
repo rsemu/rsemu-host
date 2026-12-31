@@ -1077,3 +1077,38 @@ fn a_swap_at_a_fixed_instant_reaches_one_hash() {
         "and the hash notices whether the diskette left"
     );
 }
+
+#[test]
+fn input_commands_report_ignored_posts_and_reject_surplus_arguments() {
+    use rsemu_core::record::{InputLog, NullSink, Recorder};
+    use std::sync::Arc;
+
+    let channel = rsemu_core::host::input::channel("mon");
+    for replay in [true, false] {
+        let recorder = Arc::new(if replay {
+            Recorder::replaying(InputLog::new())
+        } else {
+            Recorder::recording()
+        });
+        recorder
+            .register(channel.clone(), Arc::new(NullSink))
+            .unwrap();
+        let env = Env {
+            input: Some((Arc::clone(&recorder), channel.clone())),
+            ..Env::default()
+        };
+        assert!(key(&env, &["0x61", "up", "x"]).contains("usage:"));
+        assert!(pointer(&env, &["1", "2", "3", "x"]).contains("usage:"));
+        for result in [key(&env, &["0x61", "down"]), pointer(&env, &["3", "4"])] {
+            if replay {
+                assert!(result.contains("replay ignores live input"), "{result}");
+            } else {
+                assert!(result.is_empty(), "{result}");
+            }
+        }
+        assert_eq!(
+            recorder.deliver(GlobalTime::ZERO).unwrap(),
+            if replay { 0 } else { 2 }
+        );
+    }
+}

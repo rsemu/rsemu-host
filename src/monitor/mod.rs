@@ -964,11 +964,9 @@ fn wires(machine: &Machine) -> String {
 /// the session's recorded input channel: a touch screen sees bit 0 of
 /// `buttons` as the finger.
 fn pointer(env: &Env<'_>, args: &[&str]) -> String {
-    let Some((recorder, channel)) = &env.input else {
-        return String::from(
-            "this session has no input channel (it needs deterministic threading)\n",
-        );
-    };
+    if args.len() > 3 {
+        return String::from("usage: pointer <x> <y> [buttons]\n");
+    }
     let parse = |i: usize, default: Option<u32>| -> ::core::result::Result<u32, String> {
         match args.get(i) {
             Some(w) => parse_number(w).map_err(|_| format!("`{w}` is not a number\n")),
@@ -981,10 +979,7 @@ fn pointer(env: &Env<'_>, args: &[&str]) -> String {
         _ => return String::from("buttons is a byte\n"),
     };
     let event = rsemu_core::host::input::InputEvent::Pointer { x, y, buttons };
-    match recorder.post(channel, &event.encode()) {
-        Ok(_) => String::new(),
-        Err(e) => format!("{e}\n"),
-    }
+    post_input(env, event)
 }
 
 /// `key <keysym> <down|up>` — post a key event, as a VNC client would.
@@ -992,12 +987,7 @@ fn pointer(env: &Env<'_>, args: &[&str]) -> String {
 /// The keysym is an X11 keysym number (`0xffc3` is F6), delivered like
 /// `pointer`'s events.
 fn key(env: &Env<'_>, args: &[&str]) -> String {
-    let Some((recorder, channel)) = &env.input else {
-        return String::from(
-            "this session has no input channel (it needs deterministic threading)\n",
-        );
-    };
-    let (Some(sym), Some(dir)) = (args.first(), args.get(1)) else {
+    let [sym, dir] = args else {
         return String::from("usage: key <keysym> <down|up>\n");
     };
     let Ok(sym) = parse_number(sym) else {
@@ -1012,8 +1002,18 @@ fn key(env: &Env<'_>, args: &[&str]) -> String {
         keysym: rsemu_core::host::input::Keysym(sym),
         down,
     };
+    post_input(env, event)
+}
+
+fn post_input(env: &Env<'_>, event: rsemu_core::host::input::InputEvent) -> String {
+    let Some((recorder, channel)) = &env.input else {
+        return String::from(
+            "this session has no input channel (it needs deterministic threading)\n",
+        );
+    };
     match recorder.post(channel, &event.encode()) {
-        Ok(_) => String::new(),
+        Ok(true) => String::new(),
+        Ok(false) => String::from("replay ignores live input\n"),
         Err(e) => format!("{e}\n"),
     }
 }
