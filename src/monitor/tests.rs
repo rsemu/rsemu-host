@@ -1112,3 +1112,34 @@ fn input_commands_report_ignored_posts_and_reject_surplus_arguments() {
         );
     }
 }
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn saving_input_mid_session_preserves_the_running_recorder() {
+    use rsemu_core::record::{Channel, InputLog, NullSink, Recorder};
+    use std::sync::Arc;
+
+    let (mut machine, hosts) = apple1();
+    let path = std::env::temp_dir().join(format!(
+        "rsemu-monitor-{} save  input.rpl",
+        std::process::id()
+    ));
+    let command = format!("save-input {}", path.display());
+    assert!(script(&mut machine, &hosts, &[&command]).contains("no input recorder"));
+    let recorder = Arc::new(Recorder::recording());
+    machine.set_recorder(Arc::clone(&recorder)).unwrap();
+    let channel = Channel::from_parts("test", "keys");
+    recorder
+        .register(channel.clone(), Arc::new(NullSink))
+        .unwrap();
+    assert!(script(&mut machine, &hosts, &["save-input"]).contains("usage:"));
+    for (i, key) in [b"a", b"b"].into_iter().enumerate() {
+        recorder.post(&channel, key).unwrap();
+        let response = script(&mut machine, &hosts, &["run 1ms", &command]);
+        assert!(response.contains("wrote"), "{response}");
+        let saved = InputLog::decode(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.len(), i + 1);
+        assert_eq!(saved, recorder.log());
+    }
+    std::fs::remove_file(path).unwrap();
+}

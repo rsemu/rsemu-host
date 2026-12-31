@@ -54,6 +54,10 @@ pub mod nvram;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod snapshot;
 
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod recording;
+
 pub mod display {
     //! Display output: the seam (`rsemu_core::host::display`), re-exported, plus
     //! the PNG writer.

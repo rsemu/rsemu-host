@@ -248,7 +248,7 @@ impl Monitor {
         let mut words = line.split_whitespace();
         let command = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
-        // A file path is the only argument of save and load. Preserve
+        // The file commands use the rest of the line as a path. Preserve
         // interior whitespace, including repeated spaces in a name.
         let path = || args.first().map(|_| line[command.len()..].trim_start());
 
@@ -316,6 +316,7 @@ impl Monitor {
             "pointer" => Response::stay(pointer(env, &args)),
             "key" => Response::stay(key(env, &args)),
             "save" => Response::stay(save(target.machine(), path())),
+            "save-input" => Response::stay(save_input(target.machine(), path())),
             "load" => Response::stay(load(
                 target.machine_mut(),
                 env.timeline.as_deref_mut(),
@@ -1037,6 +1038,21 @@ fn save(machine: &Machine, path: Option<&str>) -> String {
     }
 }
 
+/// Export the current recording without draining pending input or
+/// changing the active recorder, timeline or replay position.
+fn save_input(machine: &Machine, path: Option<&str>) -> String {
+    let Some(path) = path else {
+        return String::from("usage: save-input <file>\n");
+    };
+    let Some(recorder) = machine.recorder() else {
+        return String::from("this session has no input recorder\n");
+    };
+    match crate::recording::save(recorder, path) {
+        Ok(len) => format!("wrote {len} bytes to {path}\n"),
+        Err(e) => format!("{e}\n"),
+    }
+}
+
 /// `load <file>` — restore one.
 fn load(machine: &mut Machine, timeline: Option<&mut Timeline>, path: Option<&str>) -> String {
     let Some(path) = path else {
@@ -1300,6 +1316,7 @@ state
   pointer <x> <y> [btn] post a pointer event (bit 0 of btn: left / finger)
   key <keysym> <down|up> post a key event (an X11 keysym, e.g. 0xffc3 for F6)
   save <file>           write a snapshot (paths may contain spaces)
+  save-input <file>     export the current input log without ending the session
   load <file>           restore a snapshot and restart rewind history
   timeline              the rewind history: cadence, keyframes, bytes held
   rewind <span>         go back <span>: restore the nearest keyframe and replay
@@ -1332,6 +1349,12 @@ step [n] runs n instructions on the selected processor using the debugger's
 stepper. That one splits a scheduling round, which run_until refuses to do, so
 it is NOT additive: a session that has stepped is no longer comparable with a
 headless run of the same span, and `status` says so once you have used it.
+"
+        }
+        "save-input" => {
+            "save-input <file> writes delivered events. Run the machine to deliver pending
+keys and pointer events first. In replay mode this saves the entire original
+log, including future events. Replay input:mon events in the monitor.
 "
         }
         "rewind" => {

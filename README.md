@@ -65,6 +65,28 @@ the previous machine state from a temporary in-memory backup. This costs
 roughly one extra snapshot during loading. Backups cannot undo external
 disk writes or output already sent to the host.
 
+## Saving input during a session
+
+`recording::save(&recorder, path)` encodes the log before opening the output.
+Regular files use the same replacement rules as snapshots. On Unix, a pipe
+or character device receives the bytes directly.
+
+A deterministic monitor session can export the log and keep running.
+
+```text
+key 0x61 down
+run 1ms
+save-input first key.rpl
+key 0x61 up
+run 1ms
+save-input both keys.rpl
+```
+
+Only delivered events appear in a live recording. In a replay, the file
+contains the full original log including future events. Use the monitor
+for replay of monitor keys and pointer events on the `input:mon` channel.
+Debugger edits and direct writes to guest memory stay outside the log.
+
 ## Developing
 
 Clone [rsemu-dev](https://github.com/rsemu/rsemu-dev) and run these commands
