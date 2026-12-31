@@ -10,6 +10,16 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.13](https://github.com/rsemu/rsemu-host/compare/v0.2.12...v0.2.13) - 2026-12-31
+
+### Added
+
+- *(time)* accept exact guest ticks and preserve picoseconds at monitor deadlines
+- *(recording)* save delivered input through a temporary file from live sessions
+
+### Fixed
+
+- *(monitor)* report live input ignored during replay and reject extra arguments
 ## [0.2.12](https://github.com/rsemu/rsemu-host/compare/v0.2.11...v0.2.12) - 2026-12-30
 
 ### Other
