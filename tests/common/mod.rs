@@ -103,9 +103,11 @@ pub mod machine {
 /// `host` added to them.
 pub mod host {
     pub use rsemu_core::host::*;
+    #[cfg(feature = "vnc")]
     pub use rsemu_host::vnc;
 
     /// The gdb stub, plus [`arch`](gdb::arch).
+    #[cfg(feature = "gdb")]
     pub mod gdb {
         pub use rsemu_host::gdb::*;
 
