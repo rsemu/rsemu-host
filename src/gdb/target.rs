@@ -2289,7 +2289,7 @@ rsemu monitor commands (addresses are hex, lengths decimal):
   x <addr> [len]     read guest memory at a VIRTUAL address, through this CPU
   xp <addr> [len]    read guest memory at a PHYSICAL address, no translation
   translate <addr>   where this CPU's MMU maps a virtual address
-  time [raw]         virtual time in ns or an exact @count
+  time [raw|detail]  virtual time, exact @count or scheduling progress
   hash               the machine state hash (ROADMAP.md \u{a7}0)
 Every read here sets MemAttrs::debug, so nothing it looks at changes.
 ";
@@ -2380,6 +2380,27 @@ impl MachineTarget<'_> {
             Ok(pa) => format!("{addr:#x} -> {pa:#x}\n"),
             Err(e) => format!("{addr:#x}: {e}\n"),
         }
+    }
+
+    /// A run can advance the clock without finishing a scheduling
+    /// round. Show both positions without settling the machine.
+    fn monitor_time_detail(&self) -> String {
+        let scheduler = self.machine.scheduler();
+        let mut out = String::new();
+        for (name, time) in [
+            ("now", scheduler.now()),
+            ("frontier", scheduler.frontier()),
+            ("deferred", scheduler.deferred()),
+            ("quantum", scheduler.config().quantum),
+        ] {
+            let _ = writeln!(
+                out,
+                "{name:<8} {} ns (@{})",
+                time.as_nanos_nearest(),
+                time.raw()
+            );
+        }
+        out
     }
 
     /// Take the sample first, then format it outside the stop guard.
@@ -3189,7 +3210,8 @@ impl DebugTarget for MachineTarget<'_> {
             "time" => Some(match (words.next(), words.next()) {
                 (None, _) => format!("{} ns\n", self.machine.now().as_nanos_nearest()),
                 (Some("raw"), None) => format!("@{}\n", self.machine.now().raw()),
-                _ => String::from("usage: time [raw]\n"),
+                (Some("detail"), None) => self.monitor_time_detail(),
+                _ => String::from("usage: time [raw|detail]\n"),
             }),
             "hash" => Some(match self.machine.state_hash() {
                 Ok(hash) => format!("{hash:#018x}\n"),

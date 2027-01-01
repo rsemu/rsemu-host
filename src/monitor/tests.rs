@@ -1179,3 +1179,38 @@ fn diagnostics_sample_ram_without_changing_the_machine() {
         assert!(out.contains(expected), "{cmd}: {out}");
     }
 }
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn detailed_time_distinguishes_deferred_work_without_settling_it() {
+    let (mut machine, hosts) = apple1();
+    script(&mut machine, &hosts, &["run 1ps"]);
+    let before = machine.save().unwrap();
+    let report = script(&mut machine, &hosts, &["time detail"]);
+    assert!(report.contains("now      0 ns (@18446744)"), "{report}");
+    assert!(report.contains("frontier 0 ns (@0)"), "{report}");
+    assert!(report.contains("deferred 0 ns (@18446744)"), "{report}");
+    assert!(report.contains("quantum "), "{report}");
+    assert_eq!(before, machine.save().unwrap());
+    let later = script(&mut machine, &hosts, &["until 2ms", "time detail"]);
+    assert_ne!(machine.scheduler().frontier().raw(), 0);
+    assert!(!later.contains("frontier 0 ns (@0)"), "{later}");
+    let bad = script(&mut machine, &hosts, &["time detail extra", "time typo"]);
+    assert_eq!(bad.matches("usage: time").count(), 2, "{bad}");
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn a_missing_register_map_is_not_a_missing_processor() {
+    let (mut machine, _) = apple1();
+    let target = MachineTarget::new(&mut machine, &[]);
+    let console = Monitor::new();
+    assert!(
+        console
+            .banner(&target)
+            .contains("0 processors with debugger registers")
+    );
+    let status = console.status(&target);
+    assert!(status.contains("no debugger register maps"));
+    assert!(!status.contains("selected:"));
+}

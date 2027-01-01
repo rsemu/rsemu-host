@@ -221,7 +221,7 @@ impl Monitor {
         let machine = target.machine();
         format!(
             "monitor attached to \"{}\" — the machine is stopped at {} ns\n\
-             {} processor{}; `help` lists what this console can answer\n",
+             {} processor{} with debugger registers. `help` lists what this console can answer\n",
             machine.name(),
             machine.now().as_nanos_nearest(),
             target.cpu_count(),
@@ -404,12 +404,16 @@ impl Monitor {
         let _ = writeln!(out, "machine    \"{}\"", machine.name());
         let _ = writeln!(out, "stopped at {} ns", machine.now().as_nanos_nearest());
         let _ = writeln!(out, "threading  {}", machine.threading_mode());
-        let _ = writeln!(
-            out,
-            "processors {} (selected: {})",
-            target.cpu_count(),
-            self.cpu
-        );
+        if target.cpu_count() == 0 {
+            out.push_str("processors no debugger register maps in this build\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "processors {} with debugger registers (selected: {})",
+                target.cpu_count(),
+                self.cpu
+            );
+        }
         let _ = writeln!(out, "devices    {}", machine.devices().len());
         match machine.state_hash() {
             Ok(hash) => {
@@ -1308,7 +1312,7 @@ memory
   translate <addr>      where the selected processor's MMU maps an address
 
 state
-  time [raw]            virtual time in ns or an exact @count
+  time [raw|detail]     virtual time, exact @count or scheduling progress
   hash                  the machine state hash (ROADMAP.md \u{a7}0)
   pointer <x> <y> [btn] post a pointer event (bit 0 of btn: left / finger)
   key <keysym> <down|up> post a key event (an X11 keysym, e.g. 0xffc3 for F6)
@@ -1427,7 +1431,15 @@ Use devices to find a path. Omit the path to sample all devices together.
 Reading a counter leaves it intact. Some counters persist across a restore.
 "
         }
-        "x" | "xp" | "map" | "devices" | "spaces" | "translate" | "time" => {
+        "time" => {
+            "time shows virtual nanoseconds. time raw prints an exact @count.
+time detail also shows the frontier (end of the last executed round),
+deferred time (now minus frontier) and the scheduler quantum.
+A short run can move virtual time without advancing the frontier.
+Reading time leaves any deferred work for the next run.
+"
+        }
+        "x" | "xp" | "map" | "devices" | "spaces" | "translate" => {
             "\
 Answered by the same code the gdbstub's `monitor` command uses, so what this
 prompt says and what `monitor <command>` says inside gdb are one thing.

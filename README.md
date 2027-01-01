@@ -49,6 +49,14 @@ instance path, then narrow the sample. For example, on the Apple 1
 count leaves the dirty log intact. Device-specific counters can
 survive a guest reset or snapshot restore.
 
+If two samples appear identical, use `time detail` (in GDB,
+`monitor time detail`). It shows the virtual clock, the end of the last
+executed scheduling round (`frontier`), the difference (`deferred`) and
+the configured quantum. Every row includes an exact `@count` alongside
+rounded nanoseconds. A short run can move the clock while the frontier
+stays put. Reading these values leaves replay timing intact. A processor
+without a debugger register map can still provide device diagnostics.
+
 ## Saving and resuming
 
 With `std`, `rsemu_host::snapshot::save(&machine, path)` writes the native
