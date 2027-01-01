@@ -78,6 +78,13 @@ rounded nanoseconds. A short run can move the clock while the frontier
 stays put. Reading these values leaves replay timing intact. A processor
 without a debugger register map can still provide device diagnostics.
 
+Embedders can read `rsemu_host::diagnostics::field(&machine, "boot",
+"attempts")` or all fields from one device with `diagnostics::fields`.
+Use `Condition::parse(">=", "2")` and pass the field's raw value to
+`matches`. To detect a change, construct `Condition::Different` from
+the initial value. These operations do not advance virtual time and
+work without `std`, the monitor or GDB.
+
 ## Saving and resuming
 
 With `std`, `rsemu_host::snapshot::save(&machine, path)` writes the native
