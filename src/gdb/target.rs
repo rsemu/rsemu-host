@@ -2283,6 +2283,7 @@ fn perms_text(perms: rsemu_core::space::Perms) -> String {
 const MONITOR_HELP: &str = "\
 rsemu monitor commands (addresses are hex, lengths decimal):
   devices            the device tree, with class and instance path
+  diagnostics [path] read counters and status for one device or all
   spaces             the machine's address spaces
   map [space]        what is mapped where, for this CPU's space or a named one
   x <addr> [len]     read guest memory at a VIRTUAL address, through this CPU
@@ -2379,6 +2380,35 @@ impl MachineTarget<'_> {
             Ok(pa) => format!("{addr:#x} -> {pa:#x}\n"),
             Err(e) => format!("{addr:#x}: {e}\n"),
         }
+    }
+
+    /// Take the sample first, then format it outside the stop guard.
+    /// A request for one device need not visit the others.
+    fn monitor_diagnostics(&self, path: Option<&str>) -> String {
+        let mut out = String::new();
+        if let Some(path) = path {
+            let Some(entry) = self.machine.device(path) else {
+                return format!("no device at `{}`\n", path.escape_debug());
+            };
+            let fields = {
+                let _guard = self.machine.stop_the_world();
+                entry.device().diagnostics()
+            };
+            if fields.is_empty() {
+                return format!("no diagnostics for `{}`\n", path.escape_debug());
+            }
+            for field in fields {
+                let _ = writeln!(out, "{}.{field}", path.escape_debug());
+            }
+        } else {
+            for (path, field) in self.machine.diagnostics() {
+                let _ = writeln!(out, "{}.{field}", path.escape_debug());
+            }
+            if out.is_empty() {
+                out.push_str("no device diagnostics available\n");
+            }
+        }
+        out
     }
 
     /// `map`: what is mapped where in a space.
@@ -3134,6 +3164,10 @@ impl DebugTarget for MachineTarget<'_> {
                 }
                 Some(out)
             }
+            "diagnostics" => Some(match (words.next(), words.next()) {
+                (path, None) => self.monitor_diagnostics(path),
+                _ => String::from("usage: diagnostics [path]\n"),
+            }),
             "spaces" => {
                 let mut out = String::new();
                 for entry in self.machine.spaces() {

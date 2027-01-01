@@ -39,6 +39,16 @@ The default feature is `std`. Enable the frontends you use, such as
 `gdb`, `monitor`, `vnc` or `window`. The `trace` feature also works
 with default features disabled.
 
+## Device diagnostics
+
+Run `diagnostics` in the console or `monitor diagnostics` in GDB to
+sample all participating devices together. Use `devices` to find an
+instance path, then narrow the sample. For example, on the Apple 1
+`diagnostics wram` prints `wram.bytes`, `wram.page_bytes` and
+`wram.dirty_pages` as one `path.name=value` per line. Reading the
+count leaves the dirty log intact. Device-specific counters can
+survive a guest reset or snapshot restore.
+
 ## Saving and resuming
 
 With `std`, `rsemu_host::snapshot::save(&machine, path)` writes the native

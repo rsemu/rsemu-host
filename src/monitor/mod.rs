@@ -327,7 +327,7 @@ impl Monitor {
             "trace" => Response::stay(trace(target.machine(), env, &args)),
 
             // Not ours. The gdbstub's `qRcmd` set is answered by the same
-            // target, so `devices`, `spaces`, `map`, `x`, `xp`, `translate`,
+            // target, so `devices`, `diagnostics`, `spaces`, `map`, `x`, `xp`, `translate`,
             // `time` and `hash` land here and are answered there.
             _ => match target.monitor(self.cpu, line) {
                 Some(text) => Response::stay(text),
@@ -1288,6 +1288,7 @@ execution
 
 the machine
   devices               the device tree, with class and instance path
+  diagnostics [path]    read counters and status for one device or all
   device <path>         one device: class, clock, space, properties, current state
   spaces                the machine's address spaces
   map [space]           what is mapped where
@@ -1418,6 +1419,12 @@ it is its own business and may take a while.
 Both commands run with the machine stopped, between scheduling rounds, which is
 what keeps a session reproducible: a script that runs, ejects and runs again
 lands on one state hash every time.
+"
+        }
+        "diagnostics" => {
+            "diagnostics [path] shows read-only device fields as path.name=value.
+Use devices to find a path. Omit the path to sample all devices together.
+Reading a counter leaves it intact. Some counters persist across a restore.
 "
         }
         "x" | "xp" | "map" | "devices" | "spaces" | "translate" | "time" => {

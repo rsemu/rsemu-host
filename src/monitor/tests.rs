@@ -1155,3 +1155,27 @@ fn raw_time_round_trips_even_between_nanoseconds() {
     assert_eq!(machine.now().raw(), 18_446_745, "{second}");
     assert!(second.contains("@18446745"), "{second}");
 }
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn diagnostics_sample_ram_without_changing_the_machine() {
+    let (mut machine, hosts) = apple1();
+    let before = machine.state_hash().unwrap();
+    let one = script(&mut machine, &hosts, &["diagnostics wram"]);
+    assert!(one.starts_with("wram.bytes="), "{one}");
+    assert!(one.contains("\nwram.page_bytes="));
+    assert!(one.contains("\nwram.dirty_pages="));
+    assert!(one.lines().all(|s| s.starts_with("wram.")));
+    let all = script(&mut machine, &hosts, &["diagnostics"]);
+    assert!(all.contains(&one));
+    assert_eq!(before, machine.state_hash().unwrap());
+    for (cmd, expected) in [
+        ("diagnostics pia", "no diagnostics for `pia`"),
+        ("diagnostics missing", "no device at `missing`"),
+        ("diagnostics wram pia", "usage: diagnostics [path]"),
+        ("help diagnostics", "path.name=value"),
+    ] {
+        let out = script(&mut machine, &hosts, &[cmd]);
+        assert!(out.contains(expected), "{cmd}: {out}");
+    }
+}
