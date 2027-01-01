@@ -59,6 +59,12 @@ Existing symlinks to regular files are followed. Other hard links keep the
 previous contents. A successful rename does not guarantee durability after
 power loss.
 
+To inspect or hash the same capture you write, call
+`machine.save_buffered()` once. Pass the result by reference to
+`rsemu_host::snapshot::save_buffered(&capture, path)`. You can read the
+chunks through `capture.reader()` even after the machine has advanced.
+Neither operation copies the chunk payloads.
+
 In the monitor, paths can contain spaces. Enter them without quotes.
 
 ```text

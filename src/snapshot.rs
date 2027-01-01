@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use rsemu_core::machine::Machine;
-use rsemu_core::state::Sink;
+use rsemu_core::state::{Sink, StateWriter};
 
 /// Write the native snapshot format and return the number of bytes written.
 /// Device chunks stay buffered while the file is written. No second copy of
@@ -24,10 +24,24 @@ use rsemu_core::state::Sink;
 /// Reports a device save error or a filesystem failure. The destination
 /// directory must allow creation and renaming of files.
 pub fn save(machine: &Machine, path: impl AsRef<Path>) -> Result<usize, String> {
-    let path = path.as_ref();
     let snapshot = machine
         .save_buffered()
         .map_err(|e| format!("cannot take a snapshot: {e}"))?;
+    save_buffered(&snapshot, path)
+}
+
+/// Write an existing capture with the same file replacement rules as
+/// [`save`]. Returns the number of bytes written.
+///
+/// Call [`Machine::save_buffered`] once to hash the captured guest state
+/// with [`Machine::snapshot_hash`] and write that same snapshot to disk.
+/// Only compare these hashes across deterministic runs.
+///
+/// # Errors
+///
+/// Reports a snapshot encoding error or a filesystem failure.
+pub fn save_buffered(snapshot: &StateWriter, path: impl AsRef<Path>) -> Result<usize, String> {
+    let path = path.as_ref();
     let len = snapshot
         .encoded_len()
         .map_err(|e| format!("cannot size a snapshot: {e}"))?;
@@ -103,4 +117,27 @@ pub(crate) fn replace(path: &Path, write: impl FnOnce(&File) -> io::Result<()>) 
         io::ErrorKind::AlreadyExists,
         "no free temporary save path",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsemu_core::state::MachineShape;
+
+    #[test]
+    fn a_capture_can_be_written_again_after_replacing_an_older_file() {
+        let path =
+            std::env::temp_dir().join(format!("rsemu-buffered-{}.state", std::process::id()));
+        let mut captured = StateWriter::new(MachineShape::new());
+        captured
+            .raw_chunk("ram", "ram", 1, &[0x5a; 16_384])
+            .unwrap();
+        let expected = captured.to_vec().unwrap();
+        fs::write(&path, b"old contents").unwrap();
+        for _ in 0..2 {
+            assert_eq!(save_buffered(&captured, &path).unwrap(), expected.len());
+            assert_eq!(fs::read(&path).unwrap(), expected);
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
