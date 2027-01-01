@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.14](https://github.com/rsemu/rsemu-host/compare/v0.2.13...v0.2.14) - 2027-01-01
+
+### Added
+
+- inspect device diagnostics from the console and GDB
 ## [0.2.13](https://github.com/rsemu/rsemu-host/compare/v0.2.12...v0.2.13) - 2026-12-31
 
 ### Added
