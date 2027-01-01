@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.16](https://github.com/rsemu/rsemu-host/compare/v0.2.15...v0.2.16) - 2027-01-01
+
+### Added
+
+- wait for device diagnostics on the virtual clock and query individual fields
 ## [0.2.15](https://github.com/rsemu/rsemu-host/compare/v0.2.14...v0.2.15) - 2027-01-01
 
 ### Added
