@@ -1168,11 +1168,17 @@ fn diagnostics_sample_ram_without_changing_the_machine() {
     assert!(one.lines().all(|s| s.starts_with("wram.")));
     let all = script(&mut machine, &hosts, &["diagnostics"]);
     assert!(all.contains(&one));
+    let bytes = script(&mut machine, &hosts, &["diagnostics wram bytes"]);
+    assert_eq!(bytes, format!("{}\n", one.lines().next().unwrap()));
     assert_eq!(before, machine.state_hash().unwrap());
     for (cmd, expected) in [
         ("diagnostics pia", "no diagnostics for `pia`"),
         ("diagnostics missing", "no device at `missing`"),
-        ("diagnostics wram pia", "usage: diagnostics [path]"),
+        ("diagnostics wram pia", "no diagnostic `pia` for `wram`"),
+        (
+            "diagnostics wram bytes extra",
+            "usage: diagnostics [path [field]]",
+        ),
         ("help diagnostics", "path.name=value"),
     ] {
         let out = script(&mut machine, &hosts, &[cmd]);
@@ -1213,4 +1219,117 @@ fn a_missing_register_map_is_not_a_missing_processor() {
     let status = console.status(&target);
     assert!(status.contains("no debugger register maps"));
     assert!(!status.contains("selected:"));
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn wait_samples_now_and_at_the_deadline_without_splitting_rounds() {
+    let (mut machine, hosts) = apple1();
+    let before = machine.state_hash().unwrap();
+    for line in [
+        "wait wram bytes > 0 1s",
+        "wait wram bytes >= 0X10 1s",
+        "wait wram bytes != never 0s",
+        "wait wram dirty_pages == 1 0s",
+        "wait wram dirty_pages <= 1 0s",
+        "wait wram dirty_pages < 0x2 0s",
+    ] {
+        let out = script(&mut machine, &hosts, &[line]);
+        assert!(out.starts_with("matched wram."), "{out}");
+    }
+    for (line, expected) in [
+        ("wait", "usage"),
+        ("wait wram bytes >= 0 1s 0ms", "positive"),
+        ("wait wram bytes >= nope 1s", "unsigned"),
+        ("wait wram bytes changed 1s 1s 1s", "usage"),
+        ("wait wram missing changed 1s", "no diagnostic"),
+        ("wait missing bytes changed 1s", "no device"),
+        ("wait wram bytes == never @0", "timed out"),
+        ("wait wram dirty_pages == 0x1 @0", "timed out"),
+    ] {
+        let out = script(&mut machine, &hosts, &[line]);
+        assert!(out.contains(expected), "{line}: {out}");
+    }
+    assert_eq!(before, machine.state_hash().unwrap());
+
+    let (mut reference, _) = apple1();
+    reference
+        .run_until(crate::time::parse("21ms").unwrap())
+        .unwrap();
+    for poll in ["750us", "15ms", "1s"] {
+        let (mut m, hosts) = apple1();
+        let out = script(
+            &mut m,
+            &hosts,
+            &[&format!("wait wram bytes changed 21ms {poll}")],
+        );
+        assert!(out.contains("timed out wram.bytes="), "{out}");
+        assert_eq!(m.now(), reference.now());
+        assert_eq!(m.state_hash().unwrap(), reference.state_hash().unwrap());
+    }
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn wait_sees_a_guest_store_even_on_the_last_sample() {
+    // INC $10 / JMP $FF00
+    let mut rom = [0u8; 256];
+    rom[..5].copy_from_slice(&[0xe6, 0x10, 0x4c, 0x00, 0xff]);
+    rom[0xfd] = 0xff;
+    for timeout in ["3ms", "1s"] {
+        let (mut machine, hosts) = families().build("apple1", &[("rom", &rom)]).unwrap();
+        // Power-on zeroes RAM, marking every page dirty. Only count the
+        // guest's store below.
+        {
+            use rsemu_core::space::{EntryKind, FlatTarget};
+            let view = machine.space("cpubus").unwrap().view();
+            let entry = view.flat_view().entry(view.locate(0).unwrap()).unwrap();
+            let EntryKind::Single(leaf) = entry.kind() else {
+                panic!("expected a single RAM mapping");
+            };
+            let FlatTarget::Ram(store) = leaf.target() else {
+                panic!("expected RAM at address zero");
+            };
+            store.clear_dirty();
+            assert_eq!(store.dirty_page_count(), 0);
+        }
+        let out = script(
+            &mut machine,
+            &hosts,
+            &[&format!("wait wram dirty_pages changed {timeout} 3ms")],
+        );
+        assert!(out.contains("matched wram.dirty_pages=1"), "{out}");
+        assert_eq!(machine.now(), crate::time::parse("3ms").unwrap());
+    }
+}
+
+#[cfg(feature = "machine-apple1")]
+#[test]
+fn interrupted_or_skipped_wait_never_leaks_into_run() {
+    let (mut machine, _) = apple1();
+    let mut monitor = Monitor::new();
+    let mut target = MachineTarget::new(&mut machine, families().hooks().gdb_arches());
+    let mut env = Env {
+        hosts: None,
+        timeline: None,
+        deadline: None,
+        input: None,
+        interrupted: None,
+    };
+    for skipped in [true, false] {
+        let response = monitor.execute(&mut target, &mut env, "wait wram bytes changed 1s");
+        let Flow::Advance(span) = response.flow else {
+            panic!("{response:?}")
+        };
+        if !skipped {
+            let text = monitor.advance(&mut target, &mut env, span, |_| false);
+            assert!(!text.contains("timed out"));
+        }
+        let response = monitor.execute(&mut target, &mut env, "run 2ms");
+        let Flow::Advance(span) = response.flow else {
+            panic!("{response:?}")
+        };
+        let text = monitor.advance(&mut target, &mut env, span, |_| true);
+        assert!(!text.contains("wram"), "{text}");
+    }
 }

@@ -2283,7 +2283,7 @@ fn perms_text(perms: rsemu_core::space::Perms) -> String {
 const MONITOR_HELP: &str = "\
 rsemu monitor commands (addresses are hex, lengths decimal):
   devices            the device tree, with class and instance path
-  diagnostics [path] read counters and status for one device or all
+  diagnostics [path [field]] read counters and status
   spaces             the machine's address spaces
   map [space]        what is mapped where, for this CPU's space or a named one
   x <addr> [len]     read guest memory at a VIRTUAL address, through this CPU
@@ -2300,6 +2300,32 @@ const MONITOR_DUMP_DEFAULT: u64 = 64;
 /// The most they will show, so a typo cannot ask for a megabyte over a socket
 /// that frames one packet at a time.
 const MONITOR_DUMP_MAX: u64 = 1024;
+
+fn diagnostic_fields(machine: &Machine, path: &str) -> Result<Vec<rsemu_core::Diagnostic>, String> {
+    let entry = machine
+        .device(path)
+        .ok_or_else(|| format!("no device at `{}`\n", path.escape_debug()))?;
+    let _guard = machine.stop_the_world();
+    Ok(entry.device().diagnostics())
+}
+
+/// Take the same read-only sample for the console's wait command and GDB.
+pub(crate) fn diagnostic_field(
+    machine: &Machine,
+    path: &str,
+    field: &str,
+) -> Result<rsemu_core::Diagnostic, String> {
+    diagnostic_fields(machine, path)?
+        .into_iter()
+        .find(|f| f.name == field)
+        .ok_or_else(|| {
+            format!(
+                "no diagnostic `{}` for `{}`\n",
+                field.escape_debug(),
+                path.escape_debug()
+            )
+        })
+}
 
 impl MachineTarget<'_> {
     /// `<addr>` as a monitor command writes it: hex, with an optional `0x`.
@@ -2408,12 +2434,9 @@ impl MachineTarget<'_> {
     fn monitor_diagnostics(&self, path: Option<&str>) -> String {
         let mut out = String::new();
         if let Some(path) = path {
-            let Some(entry) = self.machine.device(path) else {
-                return format!("no device at `{}`\n", path.escape_debug());
-            };
-            let fields = {
-                let _guard = self.machine.stop_the_world();
-                entry.device().diagnostics()
+            let fields = match diagnostic_fields(self.machine, path) {
+                Ok(fields) => fields,
+                Err(err) => return err,
             };
             if fields.is_empty() {
                 return format!("no diagnostics for `{}`\n", path.escape_debug());
@@ -3185,9 +3208,15 @@ impl DebugTarget for MachineTarget<'_> {
                 }
                 Some(out)
             }
-            "diagnostics" => Some(match (words.next(), words.next()) {
-                (path, None) => self.monitor_diagnostics(path),
-                _ => String::from("usage: diagnostics [path]\n"),
+            "diagnostics" => Some(match (words.next(), words.next(), words.next()) {
+                (path, None, None) => self.monitor_diagnostics(path),
+                (Some(path), Some(field), None) => {
+                    match diagnostic_field(self.machine, path, field) {
+                        Ok(value) => format!("{}.{value}\n", path.escape_debug()),
+                        Err(err) => err,
+                    }
+                }
+                _ => String::from("usage: diagnostics [path [field]]\n"),
             }),
             "spaces" => {
                 let mut out = String::new();

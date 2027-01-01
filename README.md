@@ -47,7 +47,28 @@ instance path, then narrow the sample. For example, on the Apple 1
 `diagnostics wram` prints `wram.bytes`, `wram.page_bytes` and
 `wram.dirty_pages` as one `path.name=value` per line. Reading the
 count leaves the dirty log intact. Device-specific counters can
-survive a guest reset or snapshot restore.
+survive a guest reset or snapshot restore. To read a single field use
+`diagnostics wram dirty_pages` or `monitor diagnostics wram dirty_pages`.
+
+The console can also run the machine until a field matches. For example,
+to inspect the second boot of an ESP32 within 100 ms of virtual time,
+then wait up to 5 ms for the APP CPU to run, enter
+
+```text
+wait boot attempts >= 2 100ms 100us
+diagnostics boot
+wait cpu1 held == false 5ms 10us
+diagnostics cpu1 pc
+wait cpu0 pc changed 1ms
+```
+
+Use `==` or `!=` for an exact single word, `<`, `<=`, `>` or `>=` for
+unsigned decimal or hexadecimal numbers, or `changed` to compare with the
+starting value. The timeout is required. The optional sample interval
+defaults to 1 ms. The console checks immediately and at the timeout too,
+reporting the observed value on a match or timeout. Shorter intervals
+can catch more changes but cannot split a scheduling round. A transient
+value between samples may go unseen. Ctrl-C interrupts the wait.
 
 If two samples appear identical, use `time detail` (in GDB,
 `monitor time detail`). It shows the virtual clock, the end of the last

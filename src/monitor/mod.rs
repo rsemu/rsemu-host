@@ -20,8 +20,8 @@
 //! # The scheduler still owns time
 //!
 //! Nothing here advances a machine except [`Monitor::advance`], and that calls
-//! [`Machine::run_until`](rsemu_core::machine::Machine::run_until) in ten-millisecond
-//! slices — the same call, and the same slice, as `rsemu run --headless`.
+//! [`Machine::run_until`](rsemu_core::machine::Machine::run_until) in slices of
+//! up to ten milliseconds. `wait` also stops at diagnostic sample times.
 //! `run_until` is additive (`ROADMAP.md` §11.6), so a span taken in pieces and
 //! the same span taken whole reach the same state: a session that types
 //! `run 1s` and a headless `--for 1s` land on one state hash, which
@@ -55,6 +55,7 @@
 
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use ::core::fmt::Write as _;
 
@@ -184,6 +185,8 @@ pub struct Monitor {
     /// incomparable with a headless run, and a `status` that did not say so
     /// would be inviting somebody to paste a hash into a test.
     stepped: bool,
+    /// Consumed by the advance that follows a wait command.
+    wait: Option<wait::Wait>,
 }
 
 impl Monitor {
@@ -240,6 +243,8 @@ impl Monitor {
         env: &mut Env<'_>,
         line: &str,
     ) -> Response {
+        // A caller can choose to skip the previous response's advance.
+        self.wait = None;
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             return Response::stay(String::new());
@@ -259,6 +264,9 @@ impl Monitor {
             },
             "status" => Response::stay(self.status(target)),
 
+            "wait" => self
+                .wait_for(target.machine(), &args)
+                .unwrap_or_else(Response::stay),
             "run" | "until" => match span_of(args.first().copied()) {
                 Ok(span) => Response {
                     text: String::new(),
@@ -346,6 +354,9 @@ impl Monitor {
     /// returning false stops the advance where it is. `span` of `None` is
     /// `cont`: run to [`Env::deadline`] if there is one, and otherwise until
     /// `keep_going` says stop.
+    ///
+    /// After a `wait` command, pass the returned span back to this monitor
+    /// before executing another command. Its condition applies to one advance.
     pub fn advance(
         &mut self,
         target: &mut MachineTarget<'_>,
@@ -353,6 +364,7 @@ impl Monitor {
         span: Option<GlobalTime>,
         mut keep_going: impl FnMut(&mut Machine) -> bool,
     ) -> String {
+        let mut wait = self.wait.take();
         let start = target.machine().now();
         let end = match span {
             Some(span) => Some(start.saturating_add(span)),
@@ -370,10 +382,13 @@ impl Monitor {
             if !keep_going(target.machine_mut()) {
                 break;
             }
-            let next = match end {
-                Some(end) => end.min(now.saturating_add(SLICE)),
-                None => now.saturating_add(SLICE),
-            };
+            let mut next = now.saturating_add(SLICE);
+            if let Some(end) = end {
+                next = next.min(end);
+            }
+            if let Some(wait) = &wait {
+                next = next.min(wait.next);
+            }
             // The timeline, when the session keeps one, drives the same
             // `run_until` underneath and takes a keyframe on the round
             // boundaries its cadence falls on. Going through it rather than
@@ -385,6 +400,13 @@ impl Monitor {
             if let Err(e) = stepped {
                 let _ = writeln!(out, "rsemu: {e}");
                 break;
+            }
+            if let Some(wait) = &mut wait {
+                let expired = end.is_some_and(|end| target.machine().now() >= end);
+                if let Some(text) = wait.sample(target.machine(), expired) {
+                    out.push_str(&text);
+                    break;
+                }
             }
         }
         let now = target.machine().now();
@@ -1282,6 +1304,7 @@ session
 
 execution
   run <span>            advance virtual time by <span>, then stop
+  wait <path> <field> … wait for a diagnostic condition (help wait)
   until <time>          advance to an absolute virtual time, e.g. until 2s
   cont [span]           the same as run, or run to the session deadline or interrupt
   step [n]              one instruction (or n) on the selected processor
@@ -1292,7 +1315,7 @@ execution
 
 the machine
   devices               the device tree, with class and instance path
-  diagnostics [path]    read counters and status for one device or all
+  diagnostics [path [field]]  read device counters and status
   device <path>         one device: class, clock, space, properties, current state
   spaces                the machine's address spaces
   map [space]           what is mapped where
@@ -1335,6 +1358,15 @@ fn help(topic: Option<&str>) -> String {
         return String::from(HELP);
     };
     let text = match topic {
+        "wait" => {
+            "wait <path> <field> <op> <value> <timeout> [interval]
+wait <path> <field> changed <timeout> [interval]
+Use == or != for exact text and < <= > >= for unsigned decimal or hex.
+Sample now, every interval (default 1ms) and at the virtual timeout.
+A short-lived value between samples can be missed. Ctrl-C stops the run.
+Example: wait boot attempts >= 2 100ms 1ms
+"
+        }
         "run" | "until" | "cont" => {
             "\
 run <span> and cont <span> advance by a duration. A bare cont runs to the
@@ -1426,7 +1458,7 @@ lands on one state hash every time.
 "
         }
         "diagnostics" => {
-            "diagnostics [path] shows read-only device fields as path.name=value.
+            "diagnostics [path [field]] shows read-only device fields as path.name=value.
 Use devices to find a path. Omit the path to sample all devices together.
 Reading a counter leaves it intact. Some counters persist across a restore.
 "
